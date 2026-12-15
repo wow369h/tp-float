@@ -225,7 +225,6 @@ static NSArray<NSDictionary *> *FFLoadAllDocs(void) {
 static FFPrompter *gPrompter = nil;
 
 @implementation FFPrompter
-
 + (instancetype)shared {
     static dispatch_once_t once;
     dispatch_once(&once, ^{ gPrompter = [FFPrompter new]; });
@@ -442,12 +441,14 @@ static FFPrompter *gPrompter = nil;
     UIWindow *win = FFKeyWindow();
     if (!win) return NO;
 
-    self.host = [[UIView alloc] initWithFrame:CGRectMake(-100, -100, 2, 2)];
+    self.host = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 16, 9)];
+    self.host.backgroundColor = UIColor.clearColor;
     self.host.userInteractionEnabled = NO;
+    self.host.alpha = 0.01;
     [win addSubview:self.host];
 
     self.layer = [AVSampleBufferDisplayLayer new];
-    self.layer.frame = CGRectMake(0, 0, 2, 2);
+    self.layer.frame = CGRectMake(0, 0, 16, 9);
     self.layer.videoGravity = AVLayerVideoGravityResizeAspect;
     [self.host.layer addSublayer:self.layer];
 
@@ -472,6 +473,14 @@ static FFPrompter *gPrompter = nil;
     dispatch_resume(self.timer);
 
     [self.pip startPictureInPicture];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        FFPrompter *me = weakSelf;
+        if (!me) return;
+        if (!me.pip.isPictureInPictureActive && me.running) {
+            FFAlert(@"画中画没起来", @"系统没有允许开始画中画。可能原因：iOS 版本过低、系统设置里限制了画中画，或当前 App 正在占用摄像头/麦克风。");
+        }
+    });
     return YES;
 }
 
@@ -501,6 +510,10 @@ static FFPrompter *gPrompter = nil;
 
 - (void)pictureInPictureController:(AVPictureInPictureController *)c failedToStartPictureInPictureWithError:(NSError *)error {
     NSLog(@"[FeigeFloat] PiP failed: %@", error);
+    NSString *desc = [NSString stringWithFormat:@"%@ (%@ %ld)", error.localizedDescription ?: @"未知", error.domain, (long)error.code];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        FFAlert(@"画中画启动失败", desc);
+    });
     [self stop];
 }
 
@@ -518,6 +531,10 @@ restoreUserInterfaceForPictureInPictureStopWithCompletionHandler:(void (^)(BOOL)
 }
 
 - (void)pictureInPictureController:(AVPictureInPictureController *)c didTransitionToRenderSize:(CMVideoDimensions)size {}
+
+- (BOOL)pictureInPictureControllerIsPlaybackPaused:(AVPictureInPictureController *)c {
+    return !self.playing;
+}
 
 - (void)pictureInPictureController:(AVPictureInPictureController *)c skipByInterval:(CMTime)interval completionHandler:(void (^)(void))handler {
     double d = CMTimeGetSeconds(interval);
@@ -590,6 +607,18 @@ static void FFShowMenu(void);
 @end
 
 static FFButton *gButton = nil;
+static UIWindow *gButtonWindow = nil;
+
+@interface FFWindow : UIWindow
+@end
+
+@implementation FFWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *v = [super hitTest:point withEvent:event];
+    if (v == self || v == self.rootViewController.view) return nil;
+    return v;
+}
+@end
 
 static void FFStartDoc(NSDictionary *d) {
     NSError *err = nil;
@@ -673,9 +702,31 @@ static void FFShowMenu(void) {
 }
 
 static void FFInstallButton(void) {
-    UIWindow *win = FFKeyWindow();
-    if (!win) return;
-    if (gButton && gButton.superview == win) return;
+    UIWindowScene *scene = nil;
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        if (s.activationState == UISceneActivationStateForegroundActive) { scene = (UIWindowScene *)s; break; }
+    }
+    if (!scene) {
+        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]]) { scene = (UIWindowScene *)s; break; }
+        }
+    }
+    if (!scene) return;
+
+    if (gButtonWindow && gButtonWindow.windowScene == scene && gButton) {
+        [gButtonWindow bringSubviewToFront:gButton];
+        return;
+    }
+
+    gButtonWindow = [[FFWindow alloc] initWithWindowScene:scene];
+    gButtonWindow.frame = scene.coordinateSpace.bounds;
+    gButtonWindow.windowLevel = UIWindowLevelAlert + 5;
+    gButtonWindow.backgroundColor = UIColor.clearColor;
+    UIViewController *root = [UIViewController new];
+    root.view.backgroundColor = UIColor.clearColor;
+    gButtonWindow.rootViewController = root;
+    gButtonWindow.hidden = NO;
 
     CGFloat size = 46;
     FFButton *b = [FFButton buttonWithType:UIButtonTypeCustom];
@@ -683,8 +734,8 @@ static void FFInstallButton(void) {
     CGFloat x = [u doubleForKey:@"ff_btn_x"];
     CGFloat y = [u doubleForKey:@"ff_btn_y"];
     if (x <= 0 || y <= 0) {
-        x = win.bounds.size.width - size - 12;
-        y = win.bounds.size.height * 0.55;
+        x = gButtonWindow.bounds.size.width - size - 12;
+        y = gButtonWindow.bounds.size.height * 0.55;
     }
     b.frame = CGRectMake(x - size / 2, y - size / 2, size, size);
     b.backgroundColor = [UIColor colorWithRed:1.0 green:0.44 blue:0.13 alpha:0.92];
@@ -702,7 +753,7 @@ static void FFInstallButton(void) {
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:b action:@selector(ff_handleTap:)];
     [b addGestureRecognizer:tap];
 
-    [win addSubview:b];
+    [gButtonWindow addSubview:b];
     gButton = b;
 }
 
@@ -710,8 +761,8 @@ static void FFInstallButton(void) {
 
 __attribute__((constructor))
 static void FeigeFloatInit(void) {
-    for (int i = 0; i < 12; i++) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((1.5 + i * 1.0) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    for (int i = 0; i < 40; i++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((1.0 + i * 1.5) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             FFInstallButton();
         });
     }
