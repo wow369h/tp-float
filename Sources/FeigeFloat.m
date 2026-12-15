@@ -210,6 +210,8 @@ static NSArray<NSDictionary *> *FFLoadAllDocs(void) {
 @property (nonatomic, strong) NSArray<NSNumber *> *paraStarts;
 @property (nonatomic, strong) NSArray<NSNumber *> *paraHeights;
 @property (nonatomic, strong) NSArray<NSNumber *> *paraTops;
+@property (nonatomic, strong) NSArray<NSNumber *> *paraNormStarts;
+@property (nonatomic, assign) BOOL voicePaused;
 @property (nonatomic, copy) NSString *plainNorm;
 @property (nonatomic, assign) NSUInteger *normMap;
 @property (nonatomic, assign) NSUInteger normCount;
@@ -492,6 +494,11 @@ static NSString *FFNormUnit(unichar c) {
     }
     self.normCount = cnt;
     self.plainNorm = [[NSString alloc] initWithData:norm encoding:NSUTF8StringEncoding] ?: @"";
+    NSMutableArray *pns = [NSMutableArray arrayWithCapacity:self.paraStarts.count];
+    for (NSNumber *s in self.paraStarts) {
+        [pns addObject:@([self normIndexForOrig:s.unsignedIntegerValue])];
+    }
+    self.paraNormStarts = pns;
     self.voiceCursor = 0;
     self.targetOffset = 0;
 }
@@ -500,6 +507,17 @@ static NSString *FFNormUnit(unichar c) {
     if (!self.normMap || !self.normCount) return 0;
     if (ni >= self.normCount) ni = self.normCount - 1;
     return self.normMap[ni];
+}
+
+- (NSUInteger)normIndexForOrig:(NSUInteger)oi {
+    if (!self.normMap || !self.normCount) return 0;
+    NSUInteger lo = 0, hi = self.normCount;
+    while (lo < hi) {
+        NSUInteger mid = (lo + hi) / 2;
+        if (self.normMap[mid] < oi) lo = mid + 1;
+        else hi = mid;
+    }
+    return (lo >= self.normCount) ? self.normCount - 1 : lo;
 }
 
 - (NSUInteger)paraIndexForOrig:(NSUInteger)oi {
@@ -598,6 +616,7 @@ static NSString *FFNormUnit(unichar c) {
 
 - (void)tick {
     if (self.voiceMode) {
+        if (self.voicePaused) { [self renderFrame]; return; }
         CGFloat diff = self.targetOffset - self.offset;
         CGFloat want = diff * 0.10;
         CGFloat maxV = 26.0;
@@ -742,7 +761,7 @@ static NSString *FFNormUnit(unichar c) {
 }
 
 - (void)handleRecognized:(NSString *)text {
-    if (!self.running || !self.plainNorm.length || !text.length) return;
+    if (!self.running || !text.length) return;
 
     NSMutableString *n = [NSMutableString string];
     for (NSUInteger i = 0; i < text.length; i++) {
@@ -750,45 +769,96 @@ static NSString *FFNormUnit(unichar c) {
         if (!FFKeepChar(c)) continue;
         [n appendString:FFNormUnit(c)];
     }
-    if (n.length < 2) return;
+    if (n.length < 1) return;
 
+    if ([self handleVoiceCommand:n]) return;
+
+    if (!self.plainNorm.length) return;
     NSUInteger total = self.plainNorm.length;
     NSUInteger cursor = self.voiceCursor;
+    if (cursor >= total) return;
 
-    NSArray *lens = @[@14, @12, @10, @8, @7, @6, @5, @4];
-    NSUInteger bestEnd = 0;
+    // 只在光标附近找，向前最多 190 字（约一屏），彻底杜绝大跳页
+    NSUInteger wStart = (cursor > 36) ? cursor - 36 : 0;
+    NSUInteger wEnd = MIN(total, cursor + 190);
+    if (wEnd <= wStart) return;
+    NSRange window = NSMakeRange(wStart, wEnd - wStart);
 
+    NSArray *lens = @[@14, @12, @10, @8, @7, @6];
+    NSUInteger targetEnd = 0;
     for (NSNumber *ln in lens) {
         NSUInteger L = MIN(ln.unsignedIntegerValue, n.length);
-        if (L < 4) continue;
+        if (L < 6) continue;
         NSString *needle = [n substringFromIndex:n.length - L];
-
-        // 第一圈：光标附近（正常跟读）；第二圈：往后放宽（跳读/漏识别）
-        NSRange ranges[2];
-        NSUInteger f1 = (cursor > 24) ? cursor - 24 : 0;
-        ranges[0] = NSMakeRange(f1, MIN(total, cursor + 1800) - f1);
-        ranges[1] = NSMakeRange(cursor, MIN(total, cursor + 9000) - cursor);
-
-        for (int k = 0; k < 2; k++) {
-            if (ranges[k].length == 0 || ranges[k].length == NSNotFound) continue;
-            if (ranges[k].location + ranges[k].length > total) continue;
-            NSRange found = [self.plainNorm rangeOfString:needle options:0 range:ranges[k]];
-            if (found.location == NSNotFound) continue;
-            NSUInteger end = found.location + found.length;
-            if (end > bestEnd) bestEnd = end;
-            break;
-        }
-        if (bestEnd > 0) break;
+        NSRange found = [self.plainNorm rangeOfString:needle options:0 range:window];
+        if (found.location == NSNotFound) continue;
+        targetEnd = found.location + found.length;
+        break;
     }
+    if (targetEnd == 0 || targetEnd <= cursor) return;
+    if (targetEnd - cursor > 190) return;
 
-    if (bestEnd == 0 || bestEnd <= cursor) return;
-    self.voiceCursor = bestEnd;
+    self.voiceCursor = targetEnd;
 
-    NSUInteger oi = [self origIndexForNorm:bestEnd];
+    NSUInteger oi = [self origIndexForNorm:targetEnd];
     NSUInteger pi = [self paraIndexForOrig:oi];
     if (pi >= self.paraTops.count) return;
     CGFloat target = [self.paraTops[pi] doubleValue] - kVideoH * 0.30;
     self.targetOffset = MAX(0, target);
+}
+
+// 语音口令：暂停 / 继续 / 往下 / 往上（画中画里没法用手拖，用嘴控制）
+- (BOOL)handleVoiceCommand:(NSString *)n {
+    if (n.length > 6) return NO;
+
+    NSSet *pauseSet = [NSSet setWithArray:@[@"暂停", @"停一下", @"停下来", @"停", @"等一下", @"等一等", @"等等"]];
+    NSSet *resumeSet = [NSSet setWithArray:@[@"继续", @"接着", @"继续吧", @"接着念", @"播放", @"开始"]];
+    NSSet *downSet = [NSSet setWithArray:@[@"往下", @"往下面", @"下一点", @"下一段", @"下一页", @"快进"]];
+    NSSet *upSet = [NSSet setWithArray:@[@"往上", @"往上面", @"上一点", @"上一段", @"上一页", @"倒退"]];
+
+    if ([pauseSet containsObject:n]) { [self setVoicePaused:YES]; return YES; }
+    if ([resumeSet containsObject:n]) { [self setVoicePaused:NO]; return YES; }
+    if ([downSet containsObject:n]) { [self scrollByFraction:0.85]; return YES; }
+    if ([upSet containsObject:n]) { [self scrollByFraction:-0.85]; return YES; }
+    return NO;
+}
+
+- (void)setVoicePaused:(BOOL)paused {
+    if (paused == self.voicePaused) return;
+    self.voicePaused = paused;
+    self.playing = !paused;
+    if (!paused) {
+        // 恢复时把光标重新锚到当前看到的段落，避免久停之后一下跳走
+        [self syncCursorToOffset];
+        self.velocity = 0;
+    }
+}
+
+- (void)scrollByFraction:(CGFloat)f {
+    CGFloat visible = kVideoH - kMargin * 2;
+    CGFloat maxOffset = MAX(0, self.totalHeight - visible);
+    CGFloat next = self.offset + visible * f;
+    if (next < 0) next = 0;
+    if (next > maxOffset) next = maxOffset;
+    self.offset = next;
+    self.targetOffset = next;
+    self.velocity = 0;
+    [self syncCursorToOffset];
+    [self renderFrame];
+}
+
+- (void)syncCursorToOffset {
+    if (!self.paraTops.count || !self.paraNormStarts.count) return;
+    CGFloat probe = self.offset + kVideoH * 0.30;
+    NSUInteger lo = 0, hi = self.paraTops.count - 1, ans = 0;
+    while (lo <= hi) {
+        NSUInteger mid = (lo + hi) / 2;
+        if ([self.paraTops[mid] doubleValue] <= probe) { ans = mid; lo = mid + 1; }
+        else { if (mid == 0) break; hi = mid - 1; }
+    }
+    if (ans < self.paraNormStarts.count) {
+        self.voiceCursor = [self.paraNormStarts[ans] unsignedIntegerValue];
+    }
 }
 
 #pragma mark PiP 代理
@@ -812,7 +882,14 @@ restoreUserInterfaceForPictureInPictureStopWithCompletionHandler:(void (^)(BOOL)
 
 #pragma mark 播放代理
 
-- (void)pictureInPictureController:(AVPictureInPictureController *)c setPlaying:(BOOL)playing { self.playing = playing; }
+- (void)pictureInPictureController:(AVPictureInPictureController *)c setPlaying:(BOOL)playing {
+    if (self.voiceMode) [self setVoicePaused:!playing];
+    else self.playing = playing;
+}
+
+- (BOOL)pictureInPictureControllerIsPlaybackPaused:(AVPictureInPictureController *)c {
+    return self.voiceMode ? self.voicePaused : !self.playing;
+}
 
 - (CMTimeRange)pictureInPictureControllerTimeRangeForPlayback:(AVPictureInPictureController *)c {
     return CMTimeRangeMake(kCMTimeZero, CMTimeMakeWithSeconds(3600, 1));
