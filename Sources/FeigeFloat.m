@@ -1156,61 +1156,35 @@ static void FFAttachFloatingRow(UIViewController *vc) {
         return;
     }
 
-    UIView *bar = [[UIView alloc] init];
-    bar.tag = 0x7F10;
-    bar.translatesAutoresizingMaskIntoConstraints = NO;
-    bar.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.07];
-    bar.layer.cornerRadius = 18;
-    bar.layer.masksToBounds = YES;
-
-    UILabel *t = [[UILabel alloc] init];
-    t.text = @"悬浮提词";
-    t.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
-    t.textColor = UIColor.whiteColor;
-    t.translatesAutoresizingMaskIntoConstraints = NO;
-
-    UILabel *s = [[UILabel alloc] init];
-    s.text = @"在任意 App 上方显示提词窗";
-    s.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
-    s.textColor = [UIColor colorWithWhite:1 alpha:0.55];
-    s.translatesAutoresizingMaskIntoConstraints = NO;
-
+    // 只放在面板标题栏右侧的空白处，不覆盖任何选项行
     UISwitch *sw = [[UISwitch alloc] init];
+    sw.tag = 0x7F10;
     sw.translatesAutoresizingMaskIntoConstraints = NO;
     sw.onTintColor = [UIColor colorWithRed:1.0 green:0.44 blue:0.13 alpha:1.0];
+    sw.transform = CGAffineTransformMakeScale(0.78, 0.78);
     sw.on = [[FFPrompter shared] isActive];
     if (!gToggleTarget) gToggleTarget = [FFToggleTarget new];
     [sw addTarget:gToggleTarget action:@selector(ff_toggle:) forControlEvents:UIControlEventValueChanged];
     gFloatingSwitch = sw;
 
-    [bar addSubview:t];
-    [bar addSubview:s];
-    [bar addSubview:sw];
+    UILabel *lab = [[UILabel alloc] init];
+    lab.text = @"悬浮";
+    lab.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    lab.textColor = [UIColor colorWithWhite:1 alpha:0.65];
+    lab.translatesAutoresizingMaskIntoConstraints = NO;
+    lab.userInteractionEnabled = YES;
+
+    [host addSubview:lab];
+    [host addSubview:sw];
+    [NSLayoutConstraint activateConstraints:@[
+        [sw.trailingAnchor constraintEqualToAnchor:host.trailingAnchor constant:-12],
+        [sw.topAnchor constraintEqualToAnchor:host.topAnchor constant:26],
+        [lab.trailingAnchor constraintEqualToAnchor:sw.leadingAnchor constant:-2],
+        [lab.centerYAnchor constraintEqualToAnchor:sw.centerYAnchor],
+    ]];
 
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:gToggleTarget action:@selector(ff_openMenu:)];
-    [bar addGestureRecognizer:tap];
-
-    [host addSubview:bar];
-    [NSLayoutConstraint activateConstraints:@[
-        [bar.leadingAnchor constraintEqualToAnchor:host.leadingAnchor constant:16],
-        [bar.trailingAnchor constraintEqualToAnchor:host.trailingAnchor constant:-16],
-        [bar.bottomAnchor constraintEqualToAnchor:host.safeAreaLayoutGuide.bottomAnchor constant:-10],
-        [bar.heightAnchor constraintEqualToConstant:66],
-        [t.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:16],
-        [t.topAnchor constraintEqualToAnchor:bar.topAnchor constant:12],
-        [s.leadingAnchor constraintEqualToAnchor:t.leadingAnchor],
-        [s.topAnchor constraintEqualToAnchor:t.bottomAnchor constant:1],
-        [sw.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
-        [sw.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-16],
-    ]];
-    [host bringSubviewToFront:bar];
-
-    UIScrollView *sv = FFFirstScrollView(host);
-    if (sv) {
-        UIEdgeInsets in = sv.contentInset;
-        in.bottom += 88;
-        sv.contentInset = in;
-    }
+    [lab addGestureRecognizer:tap];
 }
 
 #pragma mark 挂钩快速设置页
