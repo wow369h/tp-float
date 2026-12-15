@@ -744,6 +744,7 @@ static NSString *FFNormUnit(unichar c) {
     [self.host removeFromSuperview];
     self.host = nil;
     [AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+    dispatch_async(dispatch_get_main_queue(), ^{ FFUpdateFloatSwitch(NO); });
 }
 
 - (BOOL)isActive { return self.running; }
@@ -965,6 +966,7 @@ void FFImportFinished(NSAttributedString *attr, NSString *name) {
 #pragma mark - 悬浮按钮
 
 static void FFShowMenu(void);
+static void FFUpdateFloatSwitch(BOOL on);
 
 @interface FFButton : UIButton
 @property (nonatomic, assign) BOOL moved;
@@ -1042,8 +1044,9 @@ static void FFPickScriptAndStart(void) {
     }
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) {
-        sheet.popoverPresentationController.sourceView = gButton;
-        sheet.popoverPresentationController.sourceRect = gButton.bounds;
+        UIView *src = gButton ?: FFKeyWindow().rootViewController.view;
+        sheet.popoverPresentationController.sourceView = src;
+        sheet.popoverPresentationController.sourceRect = gButton ? gButton.bounds : CGRectMake(src.bounds.size.width / 2, src.bounds.size.height / 2, 1, 1);
     }
     [FFTopVC() presentViewController:sheet animated:YES completion:nil];
 }
@@ -1092,13 +1095,147 @@ static void FFShowMenu(void) {
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
     if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) {
-        sheet.popoverPresentationController.sourceView = gButton;
-        sheet.popoverPresentationController.sourceRect = gButton.bounds;
+        UIView *src = gButton ?: FFKeyWindow().rootViewController.view;
+        sheet.popoverPresentationController.sourceView = src;
+        sheet.popoverPresentationController.sourceRect = gButton ? gButton.bounds : CGRectMake(src.bounds.size.width / 2, src.bounds.size.height / 2, 1, 1);
     }
     [FFTopVC() presentViewController:sheet animated:YES completion:nil];
 }
 
-static void FFInstallButton(void) {
+#pragma mark - 快速设置页里的「悬浮提词」开关
+
+static UISwitch *gFloatingSwitch = nil;
+static id gToggleTarget = nil;
+
+@interface FFToggleTarget : NSObject
+- (void)ff_toggle:(UISwitch *)sw;
+- (void)ff_openMenu:(UITapGestureRecognizer *)g;
+@end
+
+@implementation FFToggleTarget
+
+- (void)ff_toggle:(UISwitch *)sw {
+    FFPrompter *p = [FFPrompter shared];
+    if (sw.isOn) {
+        NSArray<NSDictionary *> *scripts = FFLoadAllDocs();
+        if (!scripts.count) {
+            sw.on = NO;
+            FFAlert(@"没读到稿子", @"先在 App 里打开一篇稿子，或导入一份 Word，再来开悬浮。");
+            return;
+        }
+        FFStartDoc(scripts.firstObject);
+        if (!p.isActive) sw.on = NO;
+    } else {
+        [p stop];
+    }
+}
+
+- (void)ff_openMenu:(UITapGestureRecognizer *)g {
+    FFShowMenu();
+}
+
+@end
+
+static UIScrollView *FFFirstScrollView(UIView *v) {
+    for (UIView *s in v.subviews) {
+        if ([s isKindOfClass:[UIScrollView class]]) return (UIScrollView *)s;
+        UIScrollView *f = FFFirstScrollView(s);
+        if (f) return f;
+    }
+    return nil;
+}
+
+static void FFAttachFloatingRow(UIViewController *vc) {
+    if (!vc || !vc.isViewLoaded) return;
+    UIView *host = vc.view;
+    if ([host viewWithTag:0x7F10]) {
+        gFloatingSwitch.on = [[FFPrompter shared] isActive];
+        return;
+    }
+
+    UIView *bar = [[UIView alloc] init];
+    bar.tag = 0x7F10;
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+    bar.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.07];
+    bar.layer.cornerRadius = 18;
+    bar.layer.masksToBounds = YES;
+
+    UILabel *t = [[UILabel alloc] init];
+    t.text = @"悬浮提词";
+    t.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    t.textColor = UIColor.whiteColor;
+    t.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UILabel *s = [[UILabel alloc] init];
+    s.text = @"在任意 App 上方显示提词窗";
+    s.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+    s.textColor = [UIColor colorWithWhite:1 alpha:0.55];
+    s.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UISwitch *sw = [[UISwitch alloc] init];
+    sw.translatesAutoresizingMaskIntoConstraints = NO;
+    sw.onTintColor = [UIColor colorWithRed:1.0 green:0.44 blue:0.13 alpha:1.0];
+    sw.on = [[FFPrompter shared] isActive];
+    if (!gToggleTarget) gToggleTarget = [FFToggleTarget new];
+    [sw addTarget:gToggleTarget action:@selector(ff_toggle:) forControlEvents:UIControlEventValueChanged];
+    gFloatingSwitch = sw;
+
+    [bar addSubview:t];
+    [bar addSubview:s];
+    [bar addSubview:sw];
+
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:gToggleTarget action:@selector(ff_openMenu:)];
+    [bar addGestureRecognizer:tap];
+
+    [host addSubview:bar];
+    [NSLayoutConstraint activateConstraints:@[
+        [bar.leadingAnchor constraintEqualToAnchor:host.leadingAnchor constant:16],
+        [bar.trailingAnchor constraintEqualToAnchor:host.trailingAnchor constant:-16],
+        [bar.bottomAnchor constraintEqualToAnchor:host.safeAreaLayoutGuide.bottomAnchor constant:-10],
+        [bar.heightAnchor constraintEqualToConstant:66],
+        [t.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:16],
+        [t.topAnchor constraintEqualToAnchor:bar.topAnchor constant:12],
+        [s.leadingAnchor constraintEqualToAnchor:t.leadingAnchor],
+        [s.topAnchor constraintEqualToAnchor:t.bottomAnchor constant:1],
+        [sw.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+        [sw.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-16],
+    ]];
+    [host bringSubviewToFront:bar];
+
+    UIScrollView *sv = FFFirstScrollView(host);
+    if (sv) {
+        UIEdgeInsets in = sv.contentInset;
+        in.bottom += 88;
+        sv.contentInset = in;
+    }
+}
+
+#pragma mark 挂钩快速设置页
+
+static void (*gOrigQSAppear)(id, SEL, BOOL) = NULL;
+
+static void FFQSViewDidAppear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigQSAppear) gOrigQSAppear(self, _cmd, animated);
+    if ([self isKindOfClass:[UIViewController class]]) FFAttachFloatingRow((UIViewController *)self);
+}
+
+static void FFHookQuickSettings(void) {
+    static BOOL done = NO;
+    if (done) return;
+    Class cls = NSClassFromString(@"Teleprompter.QuickSettingsViewController");
+    if (!cls) return;
+    Method m = class_getInstanceMethod(cls, @selector(viewDidAppear:));
+    if (!m) return;
+    done = YES;
+    gOrigQSAppear = (void *)method_setImplementation(m, (IMP)FFQSViewDidAppear);
+}
+
+static void FFUpdateFloatSwitch(BOOL on) {
+    if (!gFloatingSwitch) return;
+    [gFloatingSwitch setOn:on animated:YES];
+}
+
+__attribute__((unused)) static void FFInstallButton(void) {
     UIWindowScene *scene = nil;
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
         if (![s isKindOfClass:[UIWindowScene class]]) continue;
@@ -1159,8 +1296,8 @@ static void FFInstallButton(void) {
 __attribute__((constructor))
 static void FeigeFloatInit(void) {
     for (int i = 0; i < 40; i++) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((1.0 + i * 1.5) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            FFInstallButton();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((0.5 + i * 1.0) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            FFHookQuickSettings();
         });
     }
 }
