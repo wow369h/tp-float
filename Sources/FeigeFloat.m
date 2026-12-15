@@ -215,6 +215,10 @@ static NSArray<NSDictionary *> *FFLoadAllDocs(void) {
 @property (nonatomic, assign) NSUInteger normCount;
 @property (nonatomic, assign) NSUInteger voiceCursor;
 @property (nonatomic, assign) CGFloat targetOffset;
+@property (nonatomic, assign) CGFloat velocity;
+@property (nonatomic, assign) CVPixelBufferRef pb;
+@property (nonatomic, assign) CMVideoFormatDescriptionRef fdesc;
+@property (nonatomic, assign) CGContextRef bctx;
 @property (nonatomic, assign) BOOL voiceMode;
 @property (nonatomic, strong) id voice;
 @property (nonatomic, assign) CGFloat totalHeight;
@@ -303,7 +307,9 @@ static NSArray<NSDictionary *> *FFLoadAllDocs(void) {
     self.request = [[SFSpeechAudioBufferRecognitionRequest alloc] init];
     self.request.shouldReportPartialResults = YES;
     self.request.taskHint = SFSpeechRecognitionTaskHintDictation;
-    if (self.recognizer.supportsOnDeviceRecognition) self.request.requiresOnDeviceRecognition = YES;
+    if (self.recognizer.supportsOnDeviceRecognition && !self.recognizer.isAvailable) {
+        self.request.requiresOnDeviceRecognition = YES;
+    }
 
     __weak typeof(self) ws = self;
     self.task = [self.recognizer recognitionTaskWithRequest:self.request resultHandler:^(SFSpeechRecognitionResult *result, NSError *error) {
@@ -315,7 +321,7 @@ static NSArray<NSDictionary *> *FFLoadAllDocs(void) {
             dispatch_async(dispatch_get_main_queue(), ^{ if (cb) cb(t); });
         }
         if (error || result.isFinal) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 if (me.running) [me newTask];
             });
         }
@@ -346,6 +352,7 @@ static FFPrompter *gPrompter = nil;
 }
 
 - (void)dealloc {
+    [self teardownBuffers];
     if (self.normMap) { free(self.normMap); self.normMap = NULL; }
 }
 
@@ -409,6 +416,14 @@ static BOOL FFKeepChar(unichar c) {
     return NO;
 }
 
+// 归一字：数字统一转成中文数字（“2026” 会被念成“二零二六”），英文小写
+static NSString *FFNormUnit(unichar c) {
+    static NSString *digits[10] = {@"零", @"一", @"二", @"三", @"四", @"五", @"六", @"七", @"八", @"九"};
+    if (c >= '0' && c <= '9') return digits[c - '0'];
+    if (c < 128) return [NSString stringWithFormat:@"%c", (char)tolower((int)c)];
+    return [[NSString alloc] initWithCharacters:&c length:1];
+}
+
 - (void)layoutContent {
     CGFloat textW = kVideoW - kMargin * 2;
     NSString *plain = self.content.string ?: @"";
@@ -470,13 +485,9 @@ static BOOL FFKeepChar(unichar c) {
     for (NSUInteger i = 0; i < n; i++) {
         unichar c = [plain characterAtIndex:i];
         if (!FFKeepChar(c)) continue;
-        char b = (c < 128) ? (char)tolower((int)c) : 0;
-        if (b) [norm appendBytes:&b length:1];
-        else {
-            // 汉字按 UTF-8 追加
-            NSString *s = [[NSString alloc] initWithCharacters:&c length:1];
-            [norm appendData:[s dataUsingEncoding:NSUTF8StringEncoding]];
-        }
+        NSString *u = FFNormUnit(c);
+        [norm appendData:[u dataUsingEncoding:NSUTF8StringEncoding]];
+        (void)u;
         self.normMap[cnt++] = i;
     }
     self.normCount = cnt;
@@ -533,35 +544,36 @@ static BOOL FFKeepChar(unichar c) {
         }
     }];
 
-    CVPixelBufferRef pb = NULL;
-    NSDictionary *attrs = @{ (id)kCVPixelBufferIOSurfacePropertiesKey : @{} };
-    if (CVPixelBufferCreate(kCFAllocatorDefault, (size_t)kVideoW, (size_t)kVideoH,
-                            kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)attrs, &pb) != kCVReturnSuccess) return;
-    if (!pb) return;
-
-    CVPixelBufferLockBaseAddress(pb, 0);
-    void *base = CVPixelBufferGetBaseAddress(pb);
-    size_t bpr = CVPixelBufferGetBytesPerRow(pb);
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef bctx = CGBitmapContextCreate(base, (size_t)kVideoW, (size_t)kVideoH, 8, bpr, cs,
-                                              kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
-    if (bctx) {
-        CGContextSetBlendMode(bctx, kCGBlendModeCopy);
-        CGContextDrawImage(bctx, CGRectMake(0, 0, kVideoW, kVideoH), img.CGImage);
-        CGContextRelease(bctx);
+    if (!self.pb) {
+        NSDictionary *attrs = @{ (id)kCVPixelBufferIOSurfacePropertiesKey : @{} };
+        CVPixelBufferRef p = NULL;
+        if (CVPixelBufferCreate(kCFAllocatorDefault, (size_t)kVideoW, (size_t)kVideoH,
+                                kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)attrs, &p) != kCVReturnSuccess) return;
+        if (!p) return;
+        self.pb = p;
+        CVPixelBufferLockBaseAddress(p, 0);
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        self.bctx = CGBitmapContextCreate(CVPixelBufferGetBaseAddress(p), (size_t)kVideoW, (size_t)kVideoH,
+                                          8, CVPixelBufferGetBytesPerRow(p), cs,
+                                          kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
+        CGColorSpaceRelease(cs);
+        CMVideoFormatDescriptionRef fd = NULL;
+        CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, p, &fd);
+        self.fdesc = fd;
     }
-    CGColorSpaceRelease(cs);
-    CVPixelBufferUnlockBaseAddress(pb, 0);
 
-    CMVideoFormatDescriptionRef fdesc = NULL;
-    CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &fdesc);
-    if (fdesc) {
+    if (self.bctx) {
+        CGContextSetBlendMode(self.bctx, kCGBlendModeCopy);
+        CGContextDrawImage(self.bctx, CGRectMake(0, 0, kVideoW, kVideoH), img.CGImage);
+    }
+
+    if (self.fdesc) {
         CMSampleTimingInfo timing;
-        timing.duration = CMTimeMake(1, 10);
-        timing.presentationTimeStamp = CMTimeMake((int64_t)(CACurrentMediaTime() * 100.0), 100);
+        timing.duration = CMTimeMake(1, 60);
+        timing.presentationTimeStamp = CMTimeMake((int64_t)(CACurrentMediaTime() * 600.0), 600);
         timing.decodeTimeStamp = kCMTimeInvalid;
         CMSampleBufferRef sb = NULL;
-        CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, pb, fdesc, &timing, &sb);
+        CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, self.pb, self.fdesc, &timing, &sb);
         if (sb) {
             CFArrayRef attach = CMSampleBufferGetSampleAttachmentsArray(sb, YES);
             if (attach && CFArrayGetCount(attach) > 0) {
@@ -571,20 +583,35 @@ static BOOL FFKeepChar(unichar c) {
             if (self.layer.readyForMoreMediaData) [self.layer enqueueSampleBuffer:sb];
             CFRelease(sb);
         }
-        CFRelease(fdesc);
     }
-    CVPixelBufferRelease(pb);
+}
+
+- (void)teardownBuffers {
+    if (self.bctx) { CGContextRelease(self.bctx); self.bctx = NULL; }
+    if (self.fdesc) { CFRelease(self.fdesc); self.fdesc = NULL; }
+    if (self.pb) {
+        CVPixelBufferUnlockBaseAddress(self.pb, 0);
+        CVPixelBufferRelease(self.pb);
+        self.pb = NULL;
+    }
 }
 
 - (void)tick {
     if (self.voiceMode) {
-        CGFloat target = self.targetOffset;
-        CGFloat diff = target - self.offset;
-        if (fabs(diff) > 1.0) {
-            self.offset += diff * 0.18;
+        CGFloat diff = self.targetOffset - self.offset;
+        CGFloat want = diff * 0.10;
+        CGFloat maxV = 26.0;
+        if (want > maxV) want = maxV;
+        if (want < -maxV) want = -maxV;
+        self.velocity += (want - self.velocity) * 0.12;
+        if (fabs(diff) < 0.6 && fabs(self.velocity) < 0.05) {
+            self.offset = self.targetOffset;
+            self.velocity = 0;
+        } else {
+            self.offset += self.velocity;
         }
     } else if (self.playing) {
-        self.offset += self.speed / 10.0;
+        self.offset += self.speed / 12.0;
         CGFloat maxOffset = self.totalHeight - (kVideoH - kMargin * 2);
         if (maxOffset > 0 && self.offset > maxOffset) {
             self.offset = maxOffset;
@@ -650,7 +677,7 @@ static BOOL FFKeepChar(unichar c) {
     __weak typeof(self) weakSelf = self;
     self.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     dispatch_source_set_timer(self.timer, dispatch_time(DISPATCH_TIME_NOW, 0),
-                              (uint64_t)(0.1 * NSEC_PER_SEC), (uint64_t)(0.01 * NSEC_PER_SEC));
+                              (uint64_t)(1.0 / 60.0 * NSEC_PER_SEC), (uint64_t)(0.002 * NSEC_PER_SEC));
     dispatch_source_set_event_handler(self.timer, ^{
         FFPrompter *me = weakSelf;
         if (me) [me tick];
@@ -672,6 +699,7 @@ static BOOL FFKeepChar(unichar c) {
 - (void)stop {
     [(FFVoice *)self.voice stop];
     self.voice = nil;
+    [self teardownBuffers];
     if (self.timer) {
         dispatch_source_cancel(self.timer);
         self.timer = nil;
@@ -720,27 +748,43 @@ static BOOL FFKeepChar(unichar c) {
     for (NSUInteger i = 0; i < text.length; i++) {
         unichar c = [text characterAtIndex:i];
         if (!FFKeepChar(c)) continue;
-        if (c < 128) [n appendFormat:@"%c", (char)tolower((int)c)];
-        else [n appendString:[[NSString alloc] initWithCharacters:&c length:1]];
+        [n appendString:FFNormUnit(c)];
     }
     if (n.length < 2) return;
 
-    NSUInteger tailLen = MIN((NSUInteger)10, n.length);
-    NSString *needle = [n substringFromIndex:n.length - tailLen];
+    NSUInteger total = self.plainNorm.length;
+    NSUInteger cursor = self.voiceCursor;
 
-    NSUInteger from = (self.voiceCursor > 16) ? self.voiceCursor - 16 : 0;
-    if (from >= self.plainNorm.length) return;
-    NSUInteger to = MIN(self.plainNorm.length, self.voiceCursor + 1400);
-    if (to <= from) return;
+    NSArray *lens = @[@14, @12, @10, @8, @7, @6, @5, @4];
+    NSUInteger bestEnd = 0;
 
-    NSRange found = [self.plainNorm rangeOfString:needle options:0 range:NSMakeRange(from, to - from)];
-    if (found.location == NSNotFound) return;
+    for (NSNumber *ln in lens) {
+        NSUInteger L = MIN(ln.unsignedIntegerValue, n.length);
+        if (L < 4) continue;
+        NSString *needle = [n substringFromIndex:n.length - L];
 
-    NSUInteger end = found.location + found.length;
-    if (end <= self.voiceCursor) return;
-    self.voiceCursor = end;
+        // 第一圈：光标附近（正常跟读）；第二圈：往后放宽（跳读/漏识别）
+        NSRange ranges[2];
+        NSUInteger f1 = (cursor > 24) ? cursor - 24 : 0;
+        ranges[0] = NSMakeRange(f1, MIN(total, cursor + 1800) - f1);
+        ranges[1] = NSMakeRange(cursor, MIN(total, cursor + 9000) - cursor);
 
-    NSUInteger oi = [self origIndexForNorm:end];
+        for (int k = 0; k < 2; k++) {
+            if (ranges[k].length == 0 || ranges[k].length == NSNotFound) continue;
+            if (ranges[k].location + ranges[k].length > total) continue;
+            NSRange found = [self.plainNorm rangeOfString:needle options:0 range:ranges[k]];
+            if (found.location == NSNotFound) continue;
+            NSUInteger end = found.location + found.length;
+            if (end > bestEnd) bestEnd = end;
+            break;
+        }
+        if (bestEnd > 0) break;
+    }
+
+    if (bestEnd == 0 || bestEnd <= cursor) return;
+    self.voiceCursor = bestEnd;
+
+    NSUInteger oi = [self origIndexForNorm:bestEnd];
     NSUInteger pi = [self paraIndexForOrig:oi];
     if (pi >= self.paraTops.count) return;
     CGFloat target = [self.paraTops[pi] doubleValue] - kVideoH * 0.30;
