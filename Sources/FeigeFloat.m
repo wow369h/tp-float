@@ -897,10 +897,6 @@ restoreUserInterfaceForPictureInPictureStopWithCompletionHandler:(void (^)(BOOL)
 
 - (void)pictureInPictureController:(AVPictureInPictureController *)c didTransitionToRenderSize:(CMVideoDimensions)size {}
 
-- (BOOL)pictureInPictureControllerIsPlaybackPaused:(AVPictureInPictureController *)c {
-    return !self.playing;
-}
-
 - (void)pictureInPictureController:(AVPictureInPictureController *)c skipByInterval:(CMTime)interval completionHandler:(void (^)(void))handler {
     double d = CMTimeGetSeconds(interval);
     self.offset = MAX(0, self.offset - d * 220.0);
