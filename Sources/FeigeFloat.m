@@ -146,6 +146,82 @@ static NSArray<NSDictionary *> *FFLoadScripts(void) {
     return out;
 }
 
+#pragma mark - 自带稿库（导入的 Word/TXT，带颜色）
+
+extern void FFPresentImportFlow(void);
+
+static NSString *FFDocDir(void) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+    NSString *dir = [docs stringByAppendingPathComponent:@"FeigeFloat"];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
+static void FFSaveDoc(NSAttributedString *attr, NSString *name) {
+    NSString *safe = [name stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+    NSString *path = [FFDocDir() stringByAppendingPathComponent:[safe stringByAppendingPathExtension:@"arch"]];
+    NSError *e = nil;
+    NSData *d = [NSKeyedArchiver archivedDataWithRootObject:attr requiringSecureCoding:NO error:&e];
+    if (d) [d writeToFile:path atomically:YES];
+}
+
+static NSArray<NSDictionary *> *FFLoadStoredDocs(void) {
+    NSMutableArray *out = [NSMutableArray array];
+    NSString *dir = FFDocDir();
+    NSArray *files = [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil];
+    NSArray *sorted = [files sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        return [a compare:b];
+    }];
+    for (NSString *f in sorted) {
+        if (![f.pathExtension.lowercaseString isEqualToString:@"arch"]) continue;
+        NSString *full = [dir stringByAppendingPathComponent:f];
+        NSData *d = [NSData dataWithContentsOfFile:full];
+        if (!d) continue;
+        id obj = nil;
+        @try {
+            obj = [NSKeyedUnarchiver unarchiveObjectWithData:d];
+        } @catch (__unused NSException *ex) {
+            obj = nil;
+        }
+        if (![obj isKindOfClass:[NSAttributedString class]]) continue;
+        NSAttributedString *a = obj;
+        if (!a.length) continue;
+        [out addObject:@{ @"title": f.stringByDeletingPathExtension ?: @"导入稿", @"text": a.string ?: @"", @"attr": a, @"mine": @YES }];
+    }
+    return out;
+}
+
+static NSArray<NSDictionary *> *FFLoadAllDocs(void) {
+    NSMutableArray *all = [NSMutableArray arrayWithArray:FFLoadStoredDocs()];
+    [all addObjectsFromArray:FFLoadScripts()];
+    return all;
+}
+
+void FFImportFinished(NSAttributedString *attr, NSString *name) {
+    NSString *msg = [NSString stringWithFormat:@"%@（%lu 字）", name ?: @"导入稿", (unsigned long)attr.length];
+    UIAlertController *sh = [UIAlertController alertControllerWithTitle:@"导入成功" message:msg preferredStyle:UIAlertControllerStyleActionSheet];
+
+    [sh addAction:[UIAlertAction actionWithTitle:@"立即悬浮提词" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSError *e = nil;
+        if (![[FFPrompter shared] startWithAttributedText:attr title:name error:&e]) {
+            FFAlert(@"启动失败", e.localizedDescription ?: @"未知原因");
+        }
+    }]];
+
+    [sh addAction:[UIAlertAction actionWithTitle:@"存进悬浮稿库" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        FFSaveDoc(attr, name ?: @"导入稿");
+        FFAlert(@"已保存", @"以后点「浮」→ 选一篇稿子，就能看到它。");
+    }]];
+
+    [sh addAction:[UIAlertAction actionWithTitle:@"复制纯文本" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        UIPasteboard.generalPasteboard.string = attr.string;
+        FFAlert(@"已复制全文", @"可以直接粘到 App 的稿子里。");
+    }]];
+
+    [sh addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [FFTopVC() presentViewController:sh animated:YES completion:nil];
+}
+
 #pragma mark - 悬浮提词（画中画）
 
 @interface FFPrompter : NSObject <AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate>
@@ -166,6 +242,7 @@ static NSArray<NSDictionary *> *FFLoadScripts(void) {
 @property (nonatomic, copy) NSString *title;
 + (instancetype)shared;
 - (BOOL)startWithText:(NSString *)text title:(NSString *)title error:(NSError **)err;
+- (BOOL)startWithAttributedText:(NSAttributedString *)attr title:(NSString *)title error:(NSError **)err;
 - (void)stop;
 - (BOOL)isActive;
 @end
@@ -362,8 +439,13 @@ static FFPrompter *gPrompter = nil;
 #pragma mark 启停
 
 - (BOOL)startWithText:(NSString *)text title:(NSString *)title error:(NSError **)err {
+    NSAttributedString *attr = [[NSAttributedString alloc] initWithString:text ?: @""];
+    return [self startWithAttributedText:attr title:title error:err];
+}
+
+- (BOOL)startWithAttributedText:(NSAttributedString *)attr title:(NSString *)title error:(NSError **)err {
     [self stop];
-    if (!text.length) {
+    if (!attr.length) {
         if (err) *err = [NSError errorWithDomain:@"ffp" code:1 userInfo:@{NSLocalizedDescriptionKey : @"稿子是空的"}];
         return NO;
     }
@@ -373,7 +455,7 @@ static FFPrompter *gPrompter = nil;
     }
 
     self.title = title;
-    self.content = [self normalized:[[NSAttributedString alloc] initWithString:text]];
+    self.content = [self normalized:attr];
     self.offset = 0;
     self.playing = YES;
     [self layoutContent];
@@ -507,24 +589,33 @@ static void FFShowMenu(void);
 
 static FFButton *gButton = nil;
 
+static void FFStartDoc(NSDictionary *d) {
+    NSError *err = nil;
+    BOOL ok = NO;
+    if (d[@"attr"]) {
+        ok = [[FFPrompter shared] startWithAttributedText:d[@"attr"] title:d[@"title"] error:&err];
+    } else {
+        ok = [[FFPrompter shared] startWithText:d[@"text"] ?: @"" title:d[@"title"] error:&err];
+    }
+    if (!ok) FFAlert(@"启动失败", err.localizedDescription ?: @"未知原因");
+}
+
 static void FFPickScriptAndStart(void) {
-    NSArray<NSDictionary *> *scripts = FFLoadScripts();
+    NSArray<NSDictionary *> *scripts = FFLoadAllDocs();
     if (!scripts.count) {
-        FFAlert(@"没读到稿子", @"先去 App 里新建或打开一次稿子，再回来点「浮」。");
+        FFAlert(@"没读到稿子", @"先去 App 里新建或打开一次稿子，或者导入一份 Word，再回来点「浮」。");
         return;
     }
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"选一篇稿子悬浮" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    NSUInteger n = MIN(scripts.count, (NSUInteger)12);
+    NSUInteger n = MIN(scripts.count, (NSUInteger)14);
     for (NSUInteger i = 0; i < n; i++) {
         NSDictionary *d = scripts[i];
         NSString *t = d[@"title"] ?: @"未命名";
-        if (t.length > 16) t = [[t substringToIndex:16] stringByAppendingString:@"…"];
-        NSString *line = [NSString stringWithFormat:@"%@（%lu 字）", t, (unsigned long)[(d[@"text"] ?: @"") length]];
+        if (t.length > 14) t = [[t substringToIndex:14] stringByAppendingString:@"…"];
+        NSString *prefix = d[@"mine"] ? @"★ " : @"";
+        NSString *line = [NSString stringWithFormat:@"%@%@（%lu 字）", prefix, t, (unsigned long)[(d[@"text"] ?: @"") length]];
         [sheet addAction:[UIAlertAction actionWithTitle:line style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            NSError *err = nil;
-            if (![[FFPrompter shared] startWithText:d[@"text"] ?: @"" title:d[@"title"] error:&err]) {
-                FFAlert(@"启动失败", err.localizedDescription ?: @"未知原因");
-            }
+            FFStartDoc(d);
         }]];
     }
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
@@ -540,17 +631,17 @@ static void FFShowMenu(void) {
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"悬浮提词" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"悬浮最近一篇稿子" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        NSArray<NSDictionary *> *scripts = FFLoadScripts();
+        NSArray<NSDictionary *> *scripts = FFLoadAllDocs();
         if (!scripts.count) { FFAlert(@"没读到稿子", @"先去 App 里新建或打开一次稿子。"); return; }
-        NSDictionary *d = scripts.firstObject;
-        NSError *err = nil;
-        if (![p startWithText:d[@"text"] ?: @"" title:d[@"title"] error:&err]) {
-            FFAlert(@"启动失败", err.localizedDescription ?: @"未知原因");
-        }
+        FFStartDoc(scripts.firstObject);
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"选一篇稿子…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         FFPickScriptAndStart();
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"导入 Word / TXT（保留颜色）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        FFPresentImportFlow();
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"滚动速度：%d", (int)p.speed] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
