@@ -14,9 +14,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Show toolchain
-        run: xcodebuild -version && xcrun --sdk iphoneos --show-sdk-version
-
       - name: Build dylib
         run: |
           set -e
@@ -28,9 +25,10 @@ jobs:
             -framework UIKit -framework Foundation -framework AVFoundation \
             -framework AVKit -framework CoreMedia -framework CoreVideo \
             -framework QuartzCore -framework CoreGraphics \
-            -lsqlite3 \
+            -framework UniformTypeIdentifiers \
+            -lsqlite3 -lz \
             -install_name @executable_path/Frameworks/FeigeFloat.dylib \
-            -o dist/FeigeFloat.dylib Sources/FeigeFloat.m
+            -o dist/FeigeFloat.dylib Sources/FeigeFloat.m Sources/WordImport.m
           codesign --force --sign - dist/FeigeFloat.dylib
           lipo -info dist/FeigeFloat.dylib
           ls -l dist
