@@ -13,9 +13,9 @@
 #import <QuartzCore/QuartzCore.h>
 #import <sqlite3.h>
 
-static const CGFloat kVideoW = 720.0;
-static const CGFloat kVideoH = 1280.0;
-static const CGFloat kMargin = 44.0;
+static const CGFloat kVideoW = 1280.0;
+static const CGFloat kVideoH = 720.0;
+static const CGFloat kMargin = 36.0;
 
 #pragma mark - 基础工具
 
@@ -351,8 +351,8 @@ static FFPrompter *gPrompter = nil;
 
 - (instancetype)init {
     if ((self = [super init])) {
-        _speed = 45.0;
-        _fontSize = 48.0;
+        _speed = 50.0;
+        _fontSize = 62.0;
         _playing = YES;
         _running = NO;
         _voiceMode = YES;
@@ -743,7 +743,7 @@ static BOOL FFKeepChar(unichar c) {
     NSUInteger oi = [self origIndexForNorm:end];
     NSUInteger pi = [self paraIndexForOrig:oi];
     if (pi >= self.paraTops.count) return;
-    CGFloat target = [self.paraTops[pi] doubleValue] - kVideoH * 0.26;
+    CGFloat target = [self.paraTops[pi] doubleValue] - kVideoH * 0.30;
     self.targetOffset = MAX(0, target);
 }
 
@@ -926,13 +926,13 @@ static void FFShowMenu(void) {
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"滚动速度：%d", (int)p.speed] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        NSArray *presets = @[@25, @40, @55, @70];
+        NSArray *presets = @[@30, @45, @60, @80];
         NSUInteger idx = [presets indexOfObject:@((int)p.speed)];
         p.speed = [presets[(idx == NSNotFound) ? 0 : ((idx + 1) % presets.count)] doubleValue];
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"字号：%d", (int)p.fontSize] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        NSArray *presets = @[@38, @48, @58, @70];
+        NSArray *presets = @[@46, @56, @62, @74];
         NSUInteger idx = [presets indexOfObject:@((int)p.fontSize)];
         p.fontSize = [presets[(idx == NSNotFound) ? 0 : ((idx + 1) % presets.count)] doubleValue];
     }]];
