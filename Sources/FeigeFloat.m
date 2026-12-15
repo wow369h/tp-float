@@ -7,14 +7,15 @@
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <AVKit/AVKit.h>
+#import <Speech/Speech.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <QuartzCore/QuartzCore.h>
 #import <sqlite3.h>
 
-static const CGFloat kVideoW = 1280.0;
-static const CGFloat kVideoH = 720.0;
-static const CGFloat kMargin = 70.0;
+static const CGFloat kVideoW = 720.0;
+static const CGFloat kVideoH = 1280.0;
+static const CGFloat kMargin = 44.0;
 
 #pragma mark - 基础工具
 
@@ -206,8 +207,16 @@ static NSArray<NSDictionary *> *FFLoadAllDocs(void) {
 @property (nonatomic, strong) dispatch_source_t timer;
 @property (nonatomic, strong) NSAttributedString *content;
 @property (nonatomic, strong) NSArray<NSAttributedString *> *paragraphs;
+@property (nonatomic, strong) NSArray<NSNumber *> *paraStarts;
 @property (nonatomic, strong) NSArray<NSNumber *> *paraHeights;
 @property (nonatomic, strong) NSArray<NSNumber *> *paraTops;
+@property (nonatomic, copy) NSString *plainNorm;
+@property (nonatomic, assign) NSUInteger *normMap;
+@property (nonatomic, assign) NSUInteger normCount;
+@property (nonatomic, assign) NSUInteger voiceCursor;
+@property (nonatomic, assign) CGFloat targetOffset;
+@property (nonatomic, assign) BOOL voiceMode;
+@property (nonatomic, strong) id voice;
 @property (nonatomic, assign) CGFloat totalHeight;
 @property (nonatomic, assign) CGFloat offset;
 @property (nonatomic, assign) CGFloat speed;
@@ -220,6 +229,111 @@ static NSArray<NSDictionary *> *FFLoadAllDocs(void) {
 - (BOOL)startWithAttributedText:(NSAttributedString *)attr title:(NSString *)title error:(NSError **)err;
 - (void)stop;
 - (BOOL)isActive;
+- (void)applyVoiceMode:(BOOL)on;
+- (BOOL)isVoiceMode;
+@end
+
+#pragma mark - 语音识别（跟读）
+
+@interface FFVoice : NSObject
+@property (nonatomic, strong) AVAudioEngine *engine;
+@property (nonatomic, strong) SFSpeechAudioBufferRecognitionRequest *request;
+@property (nonatomic, strong) SFSpeechRecognitionTask *task;
+@property (nonatomic, strong) SFSpeechRecognizer *recognizer;
+@property (nonatomic, copy) void (^onText)(NSString *text);
+@property (nonatomic, assign) BOOL running;
+- (void)startWithHandler:(void (^)(NSString *text))handler;
+- (void)stop;
+@end
+
+@implementation FFVoice
+
+- (void)startWithHandler:(void (^)(NSString *))handler {
+    self.onText = handler;
+    if (!self.recognizer) {
+        self.recognizer = [[SFSpeechRecognizer alloc] initWithLocale:[NSLocale localeWithLocaleIdentifier:@"zh-CN"]];
+    }
+    __weak typeof(self) ws = self;
+    [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus st) {
+        if (st != SFSpeechRecognizerAuthorizationStatusAuthorized) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSLog(@"[FeigeFloat] 语音识别未授权: %ld", (long)st);
+            });
+            return;
+        }
+        [AVAudioSession.sharedInstance requestRecordPermission:^(BOOL granted) {
+            if (!granted) {
+                NSLog(@"[FeigeFloat] 麦克风未授权");
+                return;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{ [ws begin]; });
+        }];
+    }];
+}
+
+- (void)begin {
+    if (self.running) return;
+    NSError *err = nil;
+    AVAudioSession *s = AVAudioSession.sharedInstance;
+    [s setCategory:AVAudioSessionCategoryPlayAndRecord
+       withOptions:AVAudioSessionCategoryOptionMixWithOthers | AVAudioSessionCategoryOptionDefaultToSpeaker | AVAudioSessionCategoryOptionAllowBluetooth
+             error:&err];
+    [s setActive:YES error:&err];
+
+    self.engine = [AVAudioEngine new];
+    AVAudioInputNode *input = self.engine.inputNode;
+    AVAudioFormat *fmt = [input outputFormatForBus:0];
+    if (!fmt) { NSLog(@"[FeigeFloat] 没有可用的麦克风输入格式"); return; }
+    __weak typeof(self) ws = self;
+    [input installTapOnBus:0 bufferSize:2048 format:fmt block:^(AVAudioPCMBuffer *buf, AVAudioTime *when) {
+        FFVoice *me = ws;
+        if (me.request) [me.request appendAudioPCMBuffer:buf];
+    }];
+    [self.engine prepare];
+    if (![self.engine startAndReturnError:&err]) {
+        NSLog(@"[FeigeFloat] 麦克风启动失败: %@", err);
+        return;
+    }
+    self.running = YES;
+    [self newTask];
+}
+
+- (void)newTask {
+    if (!self.running) return;
+    self.request = [[SFSpeechAudioBufferRecognitionRequest alloc] init];
+    self.request.shouldReportPartialResults = YES;
+    self.request.taskHint = SFSpeechRecognitionTaskHintDictation;
+    if (self.recognizer.supportsOnDeviceRecognition) self.request.requiresOnDeviceRecognition = YES;
+
+    __weak typeof(self) ws = self;
+    self.task = [self.recognizer recognitionTaskWithRequest:self.request resultHandler:^(SFSpeechRecognitionResult *result, NSError *error) {
+        FFVoice *me = ws;
+        if (!me.running) return;
+        NSString *t = result.bestTranscription.formattedString;
+        if (t.length) {
+            void (^cb)(NSString *) = me.onText;
+            dispatch_async(dispatch_get_main_queue(), ^{ if (cb) cb(t); });
+        }
+        if (error || result.isFinal) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (me.running) [me newTask];
+            });
+        }
+    }];
+}
+
+- (void)stop {
+    self.running = NO;
+    [self.task cancel];
+    self.task = nil;
+    self.request = nil;
+    if (self.engine) {
+        [self.engine.inputNode removeTapOnBus:0];
+        [self.engine stop];
+        self.engine = nil;
+    }
+}
+
 @end
 
 static FFPrompter *gPrompter = nil;
@@ -231,12 +345,17 @@ static FFPrompter *gPrompter = nil;
     return gPrompter;
 }
 
+- (void)dealloc {
+    if (self.normMap) { free(self.normMap); self.normMap = NULL; }
+}
+
 - (instancetype)init {
     if ((self = [super init])) {
-        _speed = 55.0;
-        _fontSize = 58.0;
+        _speed = 45.0;
+        _fontSize = 48.0;
         _playing = YES;
         _running = NO;
+        _voiceMode = YES;
     }
     return self;
 }
@@ -248,11 +367,19 @@ static FFPrompter *gPrompter = nil;
     NSRange all = NSMakeRange(0, m.length);
     UIFont *base = [UIFont systemFontOfSize:self.fontSize weight:UIFontWeightSemibold];
 
-    NSMutableArray<NSValue *> *noColor = [NSMutableArray array];
-    [m enumerateAttribute:NSForegroundColorAttributeName inRange:all options:0 usingBlock:^(id v, NSRange r, BOOL *stop) {
-        if (!v) [noColor addObject:[NSValue valueWithRange:r]];
+    NSMutableArray<NSValue *> *toWhite = [NSMutableArray array];
+    [m enumerateAttribute:NSForegroundColorAttributeName inRange:all options:0 usingBlock:^(UIColor *c, NSRange r, BOOL *stop) {
+        if (!c) { [toWhite addObject:[NSValue valueWithRange:r]]; return; }
+        CGFloat R = 0, G = 0, B = 0, A = 1;
+        if (![c getRed:&R green:&G blue:&B alpha:&A]) {
+            CGFloat W = 0;
+            if ([c getWhite:&W alpha:&A]) { R = G = B = W; } else { R = G = B = 1; }
+        }
+        CGFloat lum = 0.299 * R + 0.587 * G + 0.114 * B;
+        // 黑底上深色字看不见：太暗的统一提亮成白色，亮色（红/黄/蓝等）保留
+        if (lum < 0.42) [toWhite addObject:[NSValue valueWithRange:r]];
     }];
-    for (NSValue *v in noColor) {
+    for (NSValue *v in toWhite) {
         [m addAttribute:NSForegroundColorAttributeName value:UIColor.whiteColor range:v.rangeValue];
     }
 
@@ -267,11 +394,19 @@ static FFPrompter *gPrompter = nil;
     if (!fontRanges.count) [m addAttribute:NSFontAttributeName value:base range:all];
 
     NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
-    ps.lineSpacing = self.fontSize * 0.30;
-    ps.paragraphSpacing = self.fontSize * 0.40;
+    ps.lineSpacing = self.fontSize * 0.26;
+    ps.paragraphSpacing = self.fontSize * 0.36;
     ps.lineBreakMode = NSLineBreakByWordWrapping;
     [m addAttribute:NSParagraphStyleAttributeName value:ps range:all];
     return m;
+}
+
+static BOOL FFKeepChar(unichar c) {
+    if (c >= 0x4E00 && c <= 0x9FFF) return YES;   // 汉字
+    if (c >= 0x3400 && c <= 0x4DBF) return YES;
+    if (c >= 0xFF01 && c <= 0xFF5E) return NO;    // 全角标点
+    if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) return YES;
+    return NO;
 }
 
 - (void)layoutContent {
@@ -279,26 +414,30 @@ static FFPrompter *gPrompter = nil;
     NSString *plain = self.content.string ?: @"";
 
     NSMutableArray<NSAttributedString *> *paras = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *starts = [NSMutableArray array];
     NSUInteger start = 0;
     for (NSUInteger i = 0; i <= plain.length; i++) {
         BOOL atEnd = (i == plain.length);
         if (!atEnd && [plain characterAtIndex:i] != '\n') continue;
         NSRange r = NSMakeRange(start, i - start);
+        NSUInteger paraStart = start;
         start = i + 1;
         if (r.length == 0) {
-            NSAttributedString *blank = [[NSAttributedString alloc] initWithString:@" "];
-            [paras addObject:blank];
+            [paras addObject:[[NSAttributedString alloc] initWithString:@" "]];
+            [starts addObject:@(paraStart)];
             continue;
         }
         NSAttributedString *sub = [self.content attributedSubstringFromRange:r];
         if (!sub) continue;
         if (sub.length <= 600) {
             [paras addObject:sub];
+            [starts addObject:@(paraStart)];
         } else {
             NSUInteger k = 0;
             while (k < sub.length) {
                 NSUInteger len = MIN((NSUInteger)600, sub.length - k);
                 [paras addObject:[sub attributedSubstringFromRange:NSMakeRange(k, len)]];
+                [starts addObject:@(paraStart + k)];
                 k += len;
             }
         }
@@ -307,21 +446,60 @@ static FFPrompter *gPrompter = nil;
     NSMutableArray<NSNumber *> *heights = [NSMutableArray arrayWithCapacity:paras.count];
     NSMutableArray<NSNumber *> *tops = [NSMutableArray arrayWithCapacity:paras.count];
     CGFloat y = 0;
-    NSDictionary *opts = @{ NSFontAttributeName : [UIFont systemFontOfSize:self.fontSize weight:UIFontWeightSemibold] };
     for (NSAttributedString *a in paras) {
         CGRect rc = [a boundingRectWithSize:CGSizeMake(textW, 100000)
                                     options:NSStringDrawingUsesLineFragmentOrigin
                                     context:nil];
-        CGFloat h = ceil(rc.size.height) + self.fontSize * 0.40;
+        CGFloat h = ceil(rc.size.height) + self.fontSize * 0.36;
         [heights addObject:@(h)];
         [tops addObject:@(y)];
         y += h;
     }
-    (void)opts;
     self.paragraphs = paras;
+    self.paraStarts = starts;
     self.paraHeights = heights;
     self.paraTops = tops;
     self.totalHeight = y;
+
+    // 归一化字符串 + 索引表（语音跟读匹配用）
+    if (self.normMap) { free(self.normMap); self.normMap = NULL; self.normCount = 0; }
+    NSUInteger n = plain.length;
+    NSMutableData *norm = [NSMutableData dataWithCapacity:n];
+    self.normMap = malloc(sizeof(NSUInteger) * MAX(n, (NSUInteger)1));
+    NSUInteger cnt = 0;
+    for (NSUInteger i = 0; i < n; i++) {
+        unichar c = [plain characterAtIndex:i];
+        if (!FFKeepChar(c)) continue;
+        char b = (c < 128) ? (char)tolower((int)c) : 0;
+        if (b) [norm appendBytes:&b length:1];
+        else {
+            // 汉字按 UTF-8 追加
+            NSString *s = [[NSString alloc] initWithCharacters:&c length:1];
+            [norm appendData:[s dataUsingEncoding:NSUTF8StringEncoding]];
+        }
+        self.normMap[cnt++] = i;
+    }
+    self.normCount = cnt;
+    self.plainNorm = [[NSString alloc] initWithData:norm encoding:NSUTF8StringEncoding] ?: @"";
+    self.voiceCursor = 0;
+    self.targetOffset = 0;
+}
+
+- (NSUInteger)origIndexForNorm:(NSUInteger)ni {
+    if (!self.normMap || !self.normCount) return 0;
+    if (ni >= self.normCount) ni = self.normCount - 1;
+    return self.normMap[ni];
+}
+
+- (NSUInteger)paraIndexForOrig:(NSUInteger)oi {
+    if (!self.paraStarts.count) return 0;
+    NSUInteger lo = 0, hi = self.paraStarts.count - 1, ans = 0;
+    while (lo <= hi) {
+        NSUInteger mid = (lo + hi) / 2;
+        if (self.paraStarts[mid].unsignedIntegerValue <= oi) { ans = mid; lo = mid + 1; }
+        else { if (mid == 0) break; hi = mid - 1; }
+    }
+    return ans;
 }
 
 #pragma mark 渲染
@@ -399,7 +577,13 @@ static FFPrompter *gPrompter = nil;
 }
 
 - (void)tick {
-    if (self.playing) {
+    if (self.voiceMode) {
+        CGFloat target = self.targetOffset;
+        CGFloat diff = target - self.offset;
+        if (fabs(diff) > 1.0) {
+            self.offset += diff * 0.18;
+        }
+    } else if (self.playing) {
         self.offset += self.speed / 10.0;
         CGFloat maxOffset = self.totalHeight - (kVideoH - kMargin * 2);
         if (maxOffset > 0 && self.offset > maxOffset) {
@@ -461,6 +645,7 @@ static FFPrompter *gPrompter = nil;
 
     self.running = YES;
     [self renderFrame];
+    if (self.voiceMode) [self startVoiceEngine];
 
     __weak typeof(self) weakSelf = self;
     self.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -485,6 +670,8 @@ static FFPrompter *gPrompter = nil;
 }
 
 - (void)stop {
+    [(FFVoice *)self.voice stop];
+    self.voice = nil;
     if (self.timer) {
         dispatch_source_cancel(self.timer);
         self.timer = nil;
@@ -502,6 +689,63 @@ static FFPrompter *gPrompter = nil;
 }
 
 - (BOOL)isActive { return self.running; }
+
+#pragma mark 语音跟读
+
+- (BOOL)isVoiceMode { return self.voiceMode; }
+
+- (void)applyVoiceMode:(BOOL)on {
+    self.voiceMode = on;
+    if (!on) {
+        [(FFVoice *)self.voice stop];
+        self.voice = nil;
+    } else if (self.running) {
+        [self startVoiceEngine];
+    }
+}
+
+- (void)startVoiceEngine {
+    if (!self.voice) self.voice = [FFVoice new];
+    __weak typeof(self) ws = self;
+    [(FFVoice *)self.voice startWithHandler:^(NSString *t) {
+        FFPrompter *me = ws;
+        if (me) [me handleRecognized:t];
+    }];
+}
+
+- (void)handleRecognized:(NSString *)text {
+    if (!self.running || !self.plainNorm.length || !text.length) return;
+
+    NSMutableString *n = [NSMutableString string];
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar c = [text characterAtIndex:i];
+        if (!FFKeepChar(c)) continue;
+        if (c < 128) [n appendFormat:@"%c", (char)tolower((int)c)];
+        else [n appendString:[[NSString alloc] initWithCharacters:&c length:1]];
+    }
+    if (n.length < 2) return;
+
+    NSUInteger tailLen = MIN((NSUInteger)10, n.length);
+    NSString *needle = [n substringFromIndex:n.length - tailLen];
+
+    NSUInteger from = (self.voiceCursor > 16) ? self.voiceCursor - 16 : 0;
+    if (from >= self.plainNorm.length) return;
+    NSUInteger to = MIN(self.plainNorm.length, self.voiceCursor + 1400);
+    if (to <= from) return;
+
+    NSRange found = [self.plainNorm rangeOfString:needle options:0 range:NSMakeRange(from, to - from)];
+    if (found.location == NSNotFound) return;
+
+    NSUInteger end = found.location + found.length;
+    if (end <= self.voiceCursor) return;
+    self.voiceCursor = end;
+
+    NSUInteger oi = [self origIndexForNorm:end];
+    NSUInteger pi = [self paraIndexForOrig:oi];
+    if (pi >= self.paraTops.count) return;
+    CGFloat target = [self.paraTops[pi] doubleValue] - kVideoH * 0.26;
+    self.targetOffset = MAX(0, target);
+}
 
 #pragma mark PiP 代理
 
@@ -675,14 +919,20 @@ static void FFShowMenu(void) {
         FFPresentImportFlow();
     }]];
 
+    [sheet addAction:[UIAlertAction actionWithTitle:(p.isVoiceMode ? @"跟读：语音跟随（改成匀速）" : @"跟读：匀速（改成语音跟随）")
+                                             style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [p applyVoiceMode:!p.isVoiceMode];
+        FFAlert(p.isVoiceMode ? @"已切到语音跟读" : @"已切到匀速滚动", p.isVoiceMode ? @"对着手机念，窗口会跟着你的语速走。下次悬浮生效，正在悬浮的话会自动接上。" : @"按设定速度匀速滚动。");
+    }]];
+
     [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"滚动速度：%d", (int)p.speed] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        NSArray *presets = @[@35, @55, @75, @95];
+        NSArray *presets = @[@25, @40, @55, @70];
         NSUInteger idx = [presets indexOfObject:@((int)p.speed)];
         p.speed = [presets[(idx == NSNotFound) ? 0 : ((idx + 1) % presets.count)] doubleValue];
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"字号：%d", (int)p.fontSize] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        NSArray *presets = @[@48, @58, @70, @84];
+        NSArray *presets = @[@38, @48, @58, @70];
         NSUInteger idx = [presets indexOfObject:@((int)p.fontSize)];
         p.fontSize = [presets[(idx == NSNotFound) ? 0 : ((idx + 1) % presets.count)] doubleValue];
     }]];
