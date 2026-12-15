@@ -25,7 +25,7 @@ jobs:
             -framework UIKit -framework Foundation -framework AVFoundation \
             -framework AVKit -framework CoreMedia -framework CoreVideo \
             -framework QuartzCore -framework CoreGraphics \
-            -framework UniformTypeIdentifiers \
+            -framework UniformTypeIdentifiers -framework Speech \
             -lsqlite3 -lz \
             -install_name @executable_path/Frameworks/FeigeFloat.dylib \
             -o dist/FeigeFloat.dylib Sources/FeigeFloat.m Sources/WordImport.m
