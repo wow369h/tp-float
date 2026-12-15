@@ -12,10 +12,14 @@
 #import <CoreVideo/CoreVideo.h>
 #import <QuartzCore/QuartzCore.h>
 #import <sqlite3.h>
+#import <objc/runtime.h>
 
 static const CGFloat kVideoW = 1280.0;
 static const CGFloat kVideoH = 720.0;
 static const CGFloat kMargin = 36.0;
+
+static void FFUpdateFloatSwitch(BOOL on);
+static void FFShowMenu(void);
 
 #pragma mark - 基础工具
 
@@ -965,9 +969,6 @@ void FFImportFinished(NSAttributedString *attr, NSString *name) {
 
 #pragma mark - 悬浮按钮
 
-static void FFShowMenu(void);
-static void FFUpdateFloatSwitch(BOOL on);
-
 @interface FFButton : UIButton
 @property (nonatomic, assign) BOOL moved;
 - (void)ff_handlePan:(UIPanGestureRecognizer *)g;
@@ -998,6 +999,8 @@ static void FFUpdateFloatSwitch(BOOL on);
 }
 
 @end
+
+static void FFShowMenu(void);
 
 static FFButton *gButton = nil;
 static UIWindow *gButtonWindow = nil;
