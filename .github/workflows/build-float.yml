@@ -1,0 +1,40 @@
+name: build-float
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'Sources/**'
+      - '.github/workflows/build-float.yml'
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: xcodebuild -version && xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build dylib
+        run: |
+          set -e
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          mkdir -p dist
+          xcrun --sdk iphoneos clang -arch arm64 \
+            -miphoneos-version-min=15.0 -isysroot "$SDK" \
+            -dynamiclib -fobjc-arc -O2 -Wall \
+            -framework UIKit -framework Foundation -framework AVFoundation \
+            -framework AVKit -framework CoreMedia -framework CoreVideo \
+            -framework QuartzCore -framework CoreGraphics \
+            -lsqlite3 \
+            -install_name @executable_path/Frameworks/FeigeFloat.dylib \
+            -o dist/FeigeFloat.dylib Sources/FeigeFloat.m
+          codesign --force --sign - dist/FeigeFloat.dylib
+          lipo -info dist/FeigeFloat.dylib
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FeigeFloat
+          path: dist/FeigeFloat.dylib
