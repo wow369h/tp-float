@@ -197,31 +197,6 @@ static NSArray<NSDictionary *> *FFLoadAllDocs(void) {
     return all;
 }
 
-void FFImportFinished(NSAttributedString *attr, NSString *name) {
-    NSString *msg = [NSString stringWithFormat:@"%@（%lu 字）", name ?: @"导入稿", (unsigned long)attr.length];
-    UIAlertController *sh = [UIAlertController alertControllerWithTitle:@"导入成功" message:msg preferredStyle:UIAlertControllerStyleActionSheet];
-
-    [sh addAction:[UIAlertAction actionWithTitle:@"立即悬浮提词" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        NSError *e = nil;
-        if (![[FFPrompter shared] startWithAttributedText:attr title:name error:&e]) {
-            FFAlert(@"启动失败", e.localizedDescription ?: @"未知原因");
-        }
-    }]];
-
-    [sh addAction:[UIAlertAction actionWithTitle:@"存进悬浮稿库" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        FFSaveDoc(attr, name ?: @"导入稿");
-        FFAlert(@"已保存", @"以后点「浮」→ 选一篇稿子，就能看到它。");
-    }]];
-
-    [sh addAction:[UIAlertAction actionWithTitle:@"复制纯文本" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        UIPasteboard.generalPasteboard.string = attr.string;
-        FFAlert(@"已复制全文", @"可以直接粘到 App 的稿子里。");
-    }]];
-
-    [sh addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [FFTopVC() presentViewController:sh animated:YES completion:nil];
-}
-
 #pragma mark - 悬浮提词（画中画）
 
 @interface FFPrompter : NSObject <AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate>
@@ -551,6 +526,33 @@ restoreUserInterfaceForPictureInPictureStopWithCompletionHandler:(void (^)(BOOL)
 }
 
 @end
+
+#pragma mark - 导入完成后的选择
+
+void FFImportFinished(NSAttributedString *attr, NSString *name) {
+    NSString *msg = [NSString stringWithFormat:@"%@（%lu 字）", name ?: @"导入稿", (unsigned long)attr.length];
+    UIAlertController *sh = [UIAlertController alertControllerWithTitle:@"导入成功" message:msg preferredStyle:UIAlertControllerStyleActionSheet];
+
+    [sh addAction:[UIAlertAction actionWithTitle:@"立即悬浮提词" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSError *e = nil;
+        if (![[FFPrompter shared] startWithAttributedText:attr title:name error:&e]) {
+            FFAlert(@"启动失败", e.localizedDescription ?: @"未知原因");
+        }
+    }]];
+
+    [sh addAction:[UIAlertAction actionWithTitle:@"存进悬浮稿库" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        FFSaveDoc(attr, name ?: @"导入稿");
+        FFAlert(@"已保存", @"以后点「浮」→ 选一篇稿子，就能看到它。");
+    }]];
+
+    [sh addAction:[UIAlertAction actionWithTitle:@"复制纯文本" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        UIPasteboard.generalPasteboard.string = attr.string;
+        FFAlert(@"已复制全文", @"可以直接粘到 App 的稿子里。");
+    }]];
+
+    [sh addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [FFTopVC() presentViewController:sh animated:YES completion:nil];
+}
 
 #pragma mark - 悬浮按钮
 
