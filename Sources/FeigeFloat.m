@@ -1,0 +1,625 @@
+// FeigeFloat.m — 提词器 13.2.3 悬浮提词扩展（画中画实现）
+// 1) App 内加一个可拖动的「浮」按钮
+// 2) 点它 → 选稿子 → 系统画中画把稿子浮在任意 App / 桌面上
+// 3) 直接读 App 自己的稿子库（Core Data 的 sqlite），超长稿子也能读
+// 依赖：iOS 15+；Info.plist 需带 UIBackgroundModes = audio（打包时补上）
+
+#import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
+#import <AVKit/AVKit.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#import <QuartzCore/QuartzCore.h>
+#import <sqlite3.h>
+
+static const CGFloat kVideoW = 1280.0;
+static const CGFloat kVideoH = 720.0;
+static const CGFloat kMargin = 70.0;
+
+#pragma mark - 基础工具
+
+static UIWindow *FFKeyWindow(void) {
+    UIApplication *app = UIApplication.sharedApplication;
+    for (UIScene *scene in app.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+            if (w.isKeyWindow && !w.hidden && w.alpha > 0.01) return w;
+        }
+    }
+    for (UIScene *scene in app.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+            if (!w.hidden && w.alpha > 0.01) return w;
+        }
+    }
+    return app.windows.firstObject;
+}
+
+static UIViewController *FFTopVC(void) {
+    UIViewController *vc = FFKeyWindow().rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    return vc;
+}
+
+static void FFAlert(NSString *title, NSString *msg) {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:msg preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
+    [FFTopVC() presentViewController:a animated:YES completion:nil];
+}
+
+#pragma mark - 读稿子
+
+static NSString *FFFindStore(void) {
+    NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
+    NSString *root = dirs.firstObject ?: NSTemporaryDirectory();
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *best = nil;
+    unsigned long long bestSize = 0;
+    NSDirectoryEnumerator *en = [fm enumeratorAtPath:root];
+    for (NSString *rel in en) {
+        if (![rel.pathExtension.lowercaseString isEqualToString:@"sqlite"]) continue;
+        NSString *full = [root stringByAppendingPathComponent:rel];
+        unsigned long long sz = [[fm attributesOfItemAtPath:full error:nil] fileSize];
+        if (sz > bestSize) { bestSize = sz; best = full; }
+    }
+    return best;
+}
+
+static NSArray<NSDictionary *> *FFLoadScripts(void) {
+    NSString *src = FFFindStore();
+    if (!src) return @[];
+
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"ffp_db"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *dst = [dir stringByAppendingPathComponent:src.lastPathComponent];
+    [fm removeItemAtPath:dst error:nil];
+    [fm removeItemAtPath:[dst stringByAppendingString:@"-wal"] error:nil];
+    [fm removeItemAtPath:[dst stringByAppendingString:@"-shm"] error:nil];
+    [fm copyItemAtPath:src toPath:dst error:nil];
+    for (NSString *sfx in @[@"-wal", @"-shm"]) {
+        NSString *s = [src stringByAppendingString:sfx];
+        if ([fm fileExistsAtPath:s]) [fm copyItemAtPath:s toPath:[dst stringByAppendingString:sfx] error:nil];
+    }
+
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(dst.fileSystemRepresentation, &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return @[];
+    }
+
+    NSMutableArray<NSString *> *tables = [NSMutableArray array];
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type='table'", -1, &st, NULL) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const char *n = (const char *)sqlite3_column_text(st, 0);
+            if (n) [tables addObject:[NSString stringWithUTF8String:n]];
+        }
+    }
+    sqlite3_finalize(st);
+
+    NSString *table = nil;
+    for (NSString *t in tables) {
+        if ([t.uppercaseString containsString:@"SCRIPT"]) { table = t; break; }
+    }
+    if (!table) { sqlite3_close(db); return @[]; }
+
+    NSString *colText = nil, *colTitle = nil, *colOpen = nil;
+    NSString *q0 = [NSString stringWithFormat:@"PRAGMA table_info(%@)", table];
+    if (sqlite3_prepare_v2(db, q0.UTF8String, -1, &st, NULL) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const char *n = (const char *)sqlite3_column_text(st, 1);
+            if (!n) continue;
+            NSString *c = [NSString stringWithUTF8String:n];
+            NSString *u = c.uppercaseString;
+            if ([u isEqualToString:@"ZTEXT"]) colText = c;
+            else if ([u isEqualToString:@"ZTITLE"]) colTitle = c;
+            else if ([u containsString:@"OPENED"]) colOpen = c;
+        }
+    }
+    sqlite3_finalize(st);
+    if (!colText) { sqlite3_close(db); return @[]; }
+
+    NSMutableString *q = [NSMutableString stringWithFormat:@"SELECT %@", colText];
+    if (colTitle) [q appendFormat:@", %@", colTitle];
+    [q appendFormat:@" FROM %@ WHERE %@ IS NOT NULL", table, colText];
+    if (colOpen) [q appendFormat:@" ORDER BY %@ DESC", colOpen];
+
+    NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
+    if (sqlite3_prepare_v2(db, q.UTF8String, -1, &st, NULL) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const unsigned char *txt = sqlite3_column_text(st, 0);
+            if (!txt) continue;
+            NSString *text = [NSString stringWithUTF8String:(const char *)txt];
+            if (!text.length) continue;
+            NSString *title = @"未命名";
+            if (colTitle) {
+                const unsigned char *tt = sqlite3_column_text(st, 1);
+                if (tt) title = [NSString stringWithUTF8String:(const char *)tt];
+            }
+            [out addObject:@{@"title": title ?: @"未命名", @"text": text}];
+            if (out.count >= 100) break;
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return out;
+}
+
+#pragma mark - 悬浮提词（画中画）
+
+@interface FFPrompter : NSObject <AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate>
+@property (nonatomic, strong) AVSampleBufferDisplayLayer *layer;
+@property (nonatomic, strong) AVPictureInPictureController *pip;
+@property (nonatomic, strong) UIView *host;
+@property (nonatomic, strong) dispatch_source_t timer;
+@property (nonatomic, strong) NSAttributedString *content;
+@property (nonatomic, strong) NSArray<NSAttributedString *> *paragraphs;
+@property (nonatomic, strong) NSArray<NSNumber *> *paraHeights;
+@property (nonatomic, strong) NSArray<NSNumber *> *paraTops;
+@property (nonatomic, assign) CGFloat totalHeight;
+@property (nonatomic, assign) CGFloat offset;
+@property (nonatomic, assign) CGFloat speed;
+@property (nonatomic, assign) CGFloat fontSize;
+@property (nonatomic, assign) BOOL playing;
+@property (nonatomic, assign) BOOL running;
+@property (nonatomic, copy) NSString *title;
++ (instancetype)shared;
+- (BOOL)startWithText:(NSString *)text title:(NSString *)title error:(NSError **)err;
+- (void)stop;
+- (BOOL)isActive;
+@end
+
+static FFPrompter *gPrompter = nil;
+
+@implementation FFPrompter
+
++ (instancetype)shared {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gPrompter = [FFPrompter new]; });
+    return gPrompter;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _speed = 55.0;
+        _fontSize = 58.0;
+        _playing = YES;
+        _running = NO;
+    }
+    return self;
+}
+
+#pragma mark 排版
+
+- (NSAttributedString *)normalized:(NSAttributedString *)src {
+    NSMutableAttributedString *m = [src mutableCopy];
+    NSRange all = NSMakeRange(0, m.length);
+    UIFont *base = [UIFont systemFontOfSize:self.fontSize weight:UIFontWeightSemibold];
+
+    NSMutableArray<NSValue *> *noColor = [NSMutableArray array];
+    [m enumerateAttribute:NSForegroundColorAttributeName inRange:all options:0 usingBlock:^(id v, NSRange r, BOOL *stop) {
+        if (!v) [noColor addObject:[NSValue valueWithRange:r]];
+    }];
+    for (NSValue *v in noColor) {
+        [m addAttribute:NSForegroundColorAttributeName value:UIColor.whiteColor range:v.rangeValue];
+    }
+
+    NSMutableArray<NSValue *> *fontRanges = [NSMutableArray array];
+    [m enumerateAttribute:NSFontAttributeName inRange:all options:0 usingBlock:^(UIFont *f, NSRange r, BOOL *stop) {
+        UIFontDescriptorSymbolicTraits tr = f ? f.fontDescriptor.symbolicTraits : 0;
+        UIFont *nf = [UIFont systemFontOfSize:self.fontSize
+                                       weight:(tr & UIFontDescriptorTraitBold) ? UIFontWeightBold : UIFontWeightSemibold];
+        [m addAttribute:NSFontAttributeName value:nf range:r];
+        [fontRanges addObject:[NSValue valueWithRange:r]];
+    }];
+    if (!fontRanges.count) [m addAttribute:NSFontAttributeName value:base range:all];
+
+    NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
+    ps.lineSpacing = self.fontSize * 0.30;
+    ps.paragraphSpacing = self.fontSize * 0.40;
+    ps.lineBreakMode = NSLineBreakByWordWrapping;
+    [m addAttribute:NSParagraphStyleAttributeName value:ps range:all];
+    return m;
+}
+
+- (void)layoutContent {
+    CGFloat textW = kVideoW - kMargin * 2;
+    NSString *plain = self.content.string ?: @"";
+
+    NSMutableArray<NSAttributedString *> *paras = [NSMutableArray array];
+    NSUInteger start = 0;
+    for (NSUInteger i = 0; i <= plain.length; i++) {
+        BOOL atEnd = (i == plain.length);
+        if (!atEnd && [plain characterAtIndex:i] != '\n') continue;
+        NSRange r = NSMakeRange(start, i - start);
+        start = i + 1;
+        if (r.length == 0) {
+            NSAttributedString *blank = [[NSAttributedString alloc] initWithString:@" "];
+            [paras addObject:blank];
+            continue;
+        }
+        NSAttributedString *sub = [self.content attributedSubstringFromRange:r];
+        if (!sub) continue;
+        if (sub.length <= 600) {
+            [paras addObject:sub];
+        } else {
+            NSUInteger k = 0;
+            while (k < sub.length) {
+                NSUInteger len = MIN((NSUInteger)600, sub.length - k);
+                [paras addObject:[sub attributedSubstringFromRange:NSMakeRange(k, len)]];
+                k += len;
+            }
+        }
+    }
+
+    NSMutableArray<NSNumber *> *heights = [NSMutableArray arrayWithCapacity:paras.count];
+    NSMutableArray<NSNumber *> *tops = [NSMutableArray arrayWithCapacity:paras.count];
+    CGFloat y = 0;
+    NSDictionary *opts = @{ NSFontAttributeName : [UIFont systemFontOfSize:self.fontSize weight:UIFontWeightSemibold] };
+    for (NSAttributedString *a in paras) {
+        CGRect rc = [a boundingRectWithSize:CGSizeMake(textW, 100000)
+                                    options:NSStringDrawingUsesLineFragmentOrigin
+                                    context:nil];
+        CGFloat h = ceil(rc.size.height) + self.fontSize * 0.40;
+        [heights addObject:@(h)];
+        [tops addObject:@(y)];
+        y += h;
+    }
+    (void)opts;
+    self.paragraphs = paras;
+    self.paraHeights = heights;
+    self.paraTops = tops;
+    self.totalHeight = y;
+}
+
+#pragma mark 渲染
+
+- (void)renderFrame {
+    if (!self.running || !self.layer) return;
+    CGFloat textW = kVideoW - kMargin * 2;
+    __block CGFloat top = kMargin - self.offset;
+    __block NSArray *paras = self.paragraphs;
+    __block NSArray *heights = self.paraHeights;
+    __block NSArray *tops = self.paraTops;
+    __block CGFloat viewH = kVideoH;
+
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 1.0;
+    fmt.opaque = YES;
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(kVideoW, kVideoH) format:fmt];
+    UIImage *img = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [[UIColor blackColor] setFill];
+        UIRectFill(CGRectMake(0, 0, kVideoW, kVideoH));
+        [UIColor.whiteColor setFill];
+        for (NSUInteger i = 0; i < paras.count; i++) {
+            CGFloat py = top + [tops[i] doubleValue];
+            CGFloat ph = [heights[i] doubleValue];
+            if (py + ph < -8) continue;
+            if (py > viewH + 8) break;
+            NSAttributedString *a = paras[i];
+            [a drawWithRect:CGRectMake(kMargin, py, textW, ph)
+                    options:NSStringDrawingUsesLineFragmentOrigin
+                    context:nil];
+        }
+    }];
+
+    CVPixelBufferRef pb = NULL;
+    NSDictionary *attrs = @{ (id)kCVPixelBufferIOSurfacePropertiesKey : @{} };
+    if (CVPixelBufferCreate(kCFAllocatorDefault, (size_t)kVideoW, (size_t)kVideoH,
+                            kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)attrs, &pb) != kCVReturnSuccess) return;
+    if (!pb) return;
+
+    CVPixelBufferLockBaseAddress(pb, 0);
+    void *base = CVPixelBufferGetBaseAddress(pb);
+    size_t bpr = CVPixelBufferGetBytesPerRow(pb);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef bctx = CGBitmapContextCreate(base, (size_t)kVideoW, (size_t)kVideoH, 8, bpr, cs,
+                                              kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
+    if (bctx) {
+        CGContextSetBlendMode(bctx, kCGBlendModeCopy);
+        CGContextDrawImage(bctx, CGRectMake(0, 0, kVideoW, kVideoH), img.CGImage);
+        CGContextRelease(bctx);
+    }
+    CGColorSpaceRelease(cs);
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+
+    CMVideoFormatDescriptionRef fdesc = NULL;
+    CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &fdesc);
+    if (fdesc) {
+        CMSampleTimingInfo timing;
+        timing.duration = CMTimeMake(1, 10);
+        timing.presentationTimeStamp = CMTimeMake((int64_t)(CACurrentMediaTime() * 100.0), 100);
+        timing.decodeTimeStamp = kCMTimeInvalid;
+        CMSampleBufferRef sb = NULL;
+        CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, pb, fdesc, &timing, &sb);
+        if (sb) {
+            CFArrayRef attach = CMSampleBufferGetSampleAttachmentsArray(sb, YES);
+            if (attach && CFArrayGetCount(attach) > 0) {
+                CFMutableDictionaryRef d = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attach, 0);
+                CFDictionarySetValue(d, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+            }
+            if (self.layer.readyForMoreMediaData) [self.layer enqueueSampleBuffer:sb];
+            CFRelease(sb);
+        }
+        CFRelease(fdesc);
+    }
+    CVPixelBufferRelease(pb);
+}
+
+- (void)tick {
+    if (self.playing) {
+        self.offset += self.speed / 10.0;
+        CGFloat maxOffset = self.totalHeight - (kVideoH - kMargin * 2);
+        if (maxOffset > 0 && self.offset > maxOffset) {
+            self.offset = maxOffset;
+            self.playing = NO;
+        }
+    }
+    [self renderFrame];
+}
+
+#pragma mark 启停
+
+- (BOOL)startWithText:(NSString *)text title:(NSString *)title error:(NSError **)err {
+    [self stop];
+    if (!text.length) {
+        if (err) *err = [NSError errorWithDomain:@"ffp" code:1 userInfo:@{NSLocalizedDescriptionKey : @"稿子是空的"}];
+        return NO;
+    }
+    if (!AVPictureInPictureController.isPictureInPictureSupported) {
+        if (err) *err = [NSError errorWithDomain:@"ffp" code:2 userInfo:@{NSLocalizedDescriptionKey : @"这台设备/系统不支持画中画"}];
+        return NO;
+    }
+
+    self.title = title;
+    self.content = [self normalized:[[NSAttributedString alloc] initWithString:text]];
+    self.offset = 0;
+    self.playing = YES;
+    [self layoutContent];
+
+    AVAudioSession *s = AVAudioSession.sharedInstance;
+    [s setCategory:AVAudioSessionCategoryPlayback withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
+    [s setActive:YES error:nil];
+
+    UIWindow *win = FFKeyWindow();
+    if (!win) return NO;
+
+    self.host = [[UIView alloc] initWithFrame:CGRectMake(-100, -100, 2, 2)];
+    self.host.userInteractionEnabled = NO;
+    [win addSubview:self.host];
+
+    self.layer = [AVSampleBufferDisplayLayer new];
+    self.layer.frame = CGRectMake(0, 0, 2, 2);
+    self.layer.videoGravity = AVLayerVideoGravityResizeAspect;
+    [self.host.layer addSublayer:self.layer];
+
+    AVPictureInPictureControllerContentSource *csrc =
+        [[AVPictureInPictureControllerContentSource alloc] initWithSampleBufferDisplayLayer:self.layer
+                                                                         playbackDelegate:self];
+    self.pip = [[AVPictureInPictureController alloc] initWithContentSource:csrc];
+    self.pip.delegate = self;
+    self.pip.canStartPictureInPictureAutomaticallyFromInline = YES;
+
+    self.running = YES;
+    [self renderFrame];
+
+    __weak typeof(self) weakSelf = self;
+    self.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(self.timer, dispatch_time(DISPATCH_TIME_NOW, 0),
+                              (uint64_t)(0.1 * NSEC_PER_SEC), (uint64_t)(0.01 * NSEC_PER_SEC));
+    dispatch_source_set_event_handler(self.timer, ^{
+        FFPrompter *me = weakSelf;
+        if (me) [me tick];
+    });
+    dispatch_resume(self.timer);
+
+    [self.pip startPictureInPicture];
+    return YES;
+}
+
+- (void)stop {
+    if (self.timer) {
+        dispatch_source_cancel(self.timer);
+        self.timer = nil;
+    }
+    if (self.pip.isPictureInPictureActive) [self.pip stopPictureInPicture];
+    self.pip.delegate = nil;
+    self.pip = nil;
+    self.running = NO;
+    self.playing = NO;
+    [self.layer removeFromSuperlayer];
+    self.layer = nil;
+    [self.host removeFromSuperview];
+    self.host = nil;
+    [AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+}
+
+- (BOOL)isActive { return self.running; }
+
+#pragma mark PiP 代理
+
+- (void)pictureInPictureControllerDidStartPictureInPicture:(AVPictureInPictureController *)c {}
+- (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureController *)c { [self stop]; }
+
+- (void)pictureInPictureController:(AVPictureInPictureController *)c failedToStartPictureInPictureWithError:(NSError *)error {
+    NSLog(@"[FeigeFloat] PiP failed: %@", error);
+    [self stop];
+}
+
+- (void)pictureInPictureController:(AVPictureInPictureController *)c
+restoreUserInterfaceForPictureInPictureStopWithCompletionHandler:(void (^)(BOOL))handler {
+    handler(YES);
+}
+
+#pragma mark 播放代理
+
+- (void)pictureInPictureController:(AVPictureInPictureController *)c setPlaying:(BOOL)playing { self.playing = playing; }
+
+- (CMTimeRange)pictureInPictureControllerTimeRangeForPlayback:(AVPictureInPictureController *)c {
+    return CMTimeRangeMake(kCMTimeZero, CMTimeMakeWithSeconds(3600, 1));
+}
+
+- (void)pictureInPictureController:(AVPictureInPictureController *)c didTransitionToRenderSize:(CMVideoDimensions)size {}
+
+- (void)pictureInPictureController:(AVPictureInPictureController *)c skipByInterval:(CMTime)interval completionHandler:(void (^)(void))handler {
+    double d = CMTimeGetSeconds(interval);
+    self.offset = MAX(0, self.offset - d * 220.0);
+    handler();
+}
+
+@end
+
+#pragma mark - 悬浮按钮
+
+static void FFShowMenu(void);
+
+@interface FFButton : UIButton
+@property (nonatomic, assign) BOOL moved;
+- (void)ff_handlePan:(UIPanGestureRecognizer *)g;
+- (void)ff_handleTap:(UITapGestureRecognizer *)g;
+@end
+
+@implementation FFButton
+
+- (void)ff_handlePan:(UIPanGestureRecognizer *)g {
+    UIView *sv = self.superview;
+    CGPoint t = [g translationInView:sv];
+    if (fabs(t.x) + fabs(t.y) > 4) self.moved = YES;
+    self.center = CGPointMake(self.center.x + t.x, self.center.y + t.y);
+    [g setTranslation:CGPointZero inView:sv];
+    if (g.state == UIGestureRecognizerStateEnded) {
+        NSUserDefaults *u = NSUserDefaults.standardUserDefaults;
+        [u setDouble:self.center.x forKey:@"ff_btn_x"];
+        [u setDouble:self.center.y forKey:@"ff_btn_y"];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            self.moved = NO;
+        });
+    }
+}
+
+- (void)ff_handleTap:(UITapGestureRecognizer *)g {
+    if (self.moved) return;
+    FFShowMenu();
+}
+
+@end
+
+static FFButton *gButton = nil;
+
+static void FFPickScriptAndStart(void) {
+    NSArray<NSDictionary *> *scripts = FFLoadScripts();
+    if (!scripts.count) {
+        FFAlert(@"没读到稿子", @"先去 App 里新建或打开一次稿子，再回来点「浮」。");
+        return;
+    }
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"选一篇稿子悬浮" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    NSUInteger n = MIN(scripts.count, (NSUInteger)12);
+    for (NSUInteger i = 0; i < n; i++) {
+        NSDictionary *d = scripts[i];
+        NSString *t = d[@"title"] ?: @"未命名";
+        if (t.length > 16) t = [[t substringToIndex:16] stringByAppendingString:@"…"];
+        NSString *line = [NSString stringWithFormat:@"%@（%lu 字）", t, (unsigned long)[(d[@"text"] ?: @"") length]];
+        [sheet addAction:[UIAlertAction actionWithTitle:line style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            NSError *err = nil;
+            if (![[FFPrompter shared] startWithText:d[@"text"] ?: @"" title:d[@"title"] error:&err]) {
+                FFAlert(@"启动失败", err.localizedDescription ?: @"未知原因");
+            }
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+        sheet.popoverPresentationController.sourceView = gButton;
+        sheet.popoverPresentationController.sourceRect = gButton.bounds;
+    }
+    [FFTopVC() presentViewController:sheet animated:YES completion:nil];
+}
+
+static void FFShowMenu(void) {
+    FFPrompter *p = [FFPrompter shared];
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"悬浮提词" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"悬浮最近一篇稿子" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSArray<NSDictionary *> *scripts = FFLoadScripts();
+        if (!scripts.count) { FFAlert(@"没读到稿子", @"先去 App 里新建或打开一次稿子。"); return; }
+        NSDictionary *d = scripts.firstObject;
+        NSError *err = nil;
+        if (![p startWithText:d[@"text"] ?: @"" title:d[@"title"] error:&err]) {
+            FFAlert(@"启动失败", err.localizedDescription ?: @"未知原因");
+        }
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"选一篇稿子…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        FFPickScriptAndStart();
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"滚动速度：%d", (int)p.speed] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSArray *presets = @[@35, @55, @75, @95];
+        NSUInteger idx = [presets indexOfObject:@((int)p.speed)];
+        p.speed = [presets[(idx == NSNotFound) ? 0 : ((idx + 1) % presets.count)] doubleValue];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"字号：%d", (int)p.fontSize] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSArray *presets = @[@48, @58, @70, @84];
+        NSUInteger idx = [presets indexOfObject:@((int)p.fontSize)];
+        p.fontSize = [presets[(idx == NSNotFound) ? 0 : ((idx + 1) % presets.count)] doubleValue];
+    }]];
+
+    if (p.isActive) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"停止悬浮" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+            [p stop];
+        }]];
+    }
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
+    if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+        sheet.popoverPresentationController.sourceView = gButton;
+        sheet.popoverPresentationController.sourceRect = gButton.bounds;
+    }
+    [FFTopVC() presentViewController:sheet animated:YES completion:nil];
+}
+
+static void FFInstallButton(void) {
+    UIWindow *win = FFKeyWindow();
+    if (!win) return;
+    if (gButton && gButton.superview == win) return;
+
+    CGFloat size = 46;
+    FFButton *b = [FFButton buttonWithType:UIButtonTypeCustom];
+    NSUserDefaults *u = NSUserDefaults.standardUserDefaults;
+    CGFloat x = [u doubleForKey:@"ff_btn_x"];
+    CGFloat y = [u doubleForKey:@"ff_btn_y"];
+    if (x <= 0 || y <= 0) {
+        x = win.bounds.size.width - size - 12;
+        y = win.bounds.size.height * 0.55;
+    }
+    b.frame = CGRectMake(x - size / 2, y - size / 2, size, size);
+    b.backgroundColor = [UIColor colorWithRed:1.0 green:0.44 blue:0.13 alpha:0.92];
+    b.layer.cornerRadius = size / 2;
+    b.layer.shadowColor = UIColor.blackColor.CGColor;
+    b.layer.shadowOpacity = 0.28;
+    b.layer.shadowRadius = 4;
+    b.layer.shadowOffset = CGSizeMake(0, 2);
+    b.titleLabel.font = [UIFont systemFontOfSize:19 weight:UIFontWeightBold];
+    [b setTitle:@"浮" forState:UIControlStateNormal];
+    [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:b action:@selector(ff_handlePan:)];
+    [b addGestureRecognizer:pan];
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:b action:@selector(ff_handleTap:)];
+    [b addGestureRecognizer:tap];
+
+    [win addSubview:b];
+    gButton = b;
+}
+
+#pragma mark - 入口
+
+__attribute__((constructor))
+static void FeigeFloatInit(void) {
+    for (int i = 0; i < 12; i++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((1.5 + i * 1.0) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            FFInstallButton();
+        });
+    }
+}
