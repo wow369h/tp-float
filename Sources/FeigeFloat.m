@@ -418,11 +418,22 @@ static BOOL FFKeepChar(unichar c) {
     return NO;
 }
 
-// 归一字：数字统一转成中文数字（“2026” 会被念成“二零二六”），英文小写
+// 归一字：数字统一转成中文数字（“2026” 会被念成“二零二六”），近音近形字合并
 static NSString *FFNormUnit(unichar c) {
     static NSString *digits[10] = {@"零", @"一", @"二", @"三", @"四", @"五", @"六", @"七", @"八", @"九"};
     if (c >= '0' && c <= '9') return digits[c - '0'];
     if (c < 128) return [NSString stringWithFormat:@"%c", (char)tolower((int)c)];
+    switch (c) {
+        case 0x5730: return @"的";   // 地
+        case 0x5F97: return @"的";   // 得
+        case 0x518D: return @"在";   // 再
+        case 0x5979: return @"他";   // 她
+        case 0x5B83: return @"他";   // 它
+        case 0x54EA: return @"那";   // 哪
+        case 0x4F5C: return @"做";   // 作
+        case 0x5E10: return @"账";   // 帐
+        default: break;
+    }
     return [[NSString alloc] initWithCharacters:&c length:1];
 }
 
@@ -778,48 +789,67 @@ static NSString *FFNormUnit(unichar c) {
     NSUInteger cursor = self.voiceCursor;
     if (cursor >= total) return;
 
-    // 只在光标附近找，向前最多 190 字（约一屏），彻底杜绝大跳页
-    NSUInteger wStart = (cursor > 36) ? cursor - 36 : 0;
-    NSUInteger wEnd = MIN(total, cursor + 190);
-    if (wEnd <= wStart) return;
-    NSRange window = NSMakeRange(wStart, wEnd - wStart);
-
-    NSArray *lens = @[@14, @12, @10, @8, @7, @6];
-    NSUInteger targetEnd = 0;
-    for (NSNumber *ln in lens) {
-        NSUInteger L = MIN(ln.unsignedIntegerValue, n.length);
-        if (L < 6) continue;
-        NSString *needle = [n substringFromIndex:n.length - L];
-        NSRange found = [self.plainNorm rangeOfString:needle options:0 range:window];
-        if (found.location == NSNotFound) continue;
-        targetEnd = found.location + found.length;
-        break;
+    NSUInteger hayLen = 0;
+    unichar *hay = NULL;
+    {
+        hayLen = self.plainNorm.length;
+        hay = malloc(sizeof(unichar) * MAX(hayLen, (NSUInteger)1));
+        [self.plainNorm getCharacters:hay range:NSMakeRange(0, hayLen)];
     }
-    if (targetEnd == 0 || targetEnd <= cursor) return;
-    if (targetEnd - cursor > 190) return;
+    NSUInteger nLen = n.length;
+    unichar *ndl = malloc(sizeof(unichar) * MAX(nLen, (NSUInteger)1));
+    [n getCharacters:ndl range:NSMakeRange(0, nLen)];
 
-    self.voiceCursor = targetEnd;
+    // 窗口：往回 30 字容忍重复，往前 190 字（约一屏），绝不跳页
+    NSUInteger wStart = (cursor > 30) ? cursor - 30 : 0;
+    NSUInteger wEnd = MIN(total, cursor + 190);
 
-    NSUInteger oi = [self origIndexForNorm:targetEnd];
+    NSUInteger bestEnd = 0;
+    NSArray *lens = @[@16, @14, @12, @10, @8, @6];
+    for (NSNumber *ln in lens) {
+        NSUInteger L = MIN(ln.unsignedIntegerValue, nLen);
+        if (L < 6) continue;
+        if (wEnd <= wStart + L) continue;
+        // 容忍错字：长句容 2 个，短句容 1 个
+        NSUInteger maxErr = (L >= 10) ? 2 : 1;
+        NSUInteger need = L - maxErr;
+        NSUInteger bestHit = 0, bestStart = NSNotFound;
+        for (NSUInteger s = wStart; s + L <= wEnd; s++) {
+            NSUInteger hit = 0;
+            for (NSUInteger k = 0; k < L; k++) {
+                if (hay[s + k] == ndl[nLen - L + k]) hit++;
+            }
+            if (hit > bestHit) {
+                bestHit = hit;
+                bestStart = s;
+                if (hit == L) break;
+            }
+        }
+        if (bestStart != NSNotFound && bestHit >= need) {
+            bestEnd = bestStart + L;
+            break;
+        }
+    }
+    free(hay);
+    free(ndl);
+    if (bestEnd == 0 || bestEnd <= cursor) return;
+
+    self.voiceCursor = bestEnd;
+
+    NSUInteger oi = [self origIndexForNorm:bestEnd];
     NSUInteger pi = [self paraIndexForOrig:oi];
     if (pi >= self.paraTops.count) return;
     CGFloat target = [self.paraTops[pi] doubleValue] - kVideoH * 0.30;
     self.targetOffset = MAX(0, target);
 }
 
-// 语音口令：暂停 / 继续 / 往下 / 往上（画中画里没法用手拖，用嘴控制）
+// 语音口令：只保留暂停/继续（不做翻页）
 - (BOOL)handleVoiceCommand:(NSString *)n {
     if (n.length > 6) return NO;
-
     NSSet *pauseSet = [NSSet setWithArray:@[@"暂停", @"停一下", @"停下来", @"停", @"等一下", @"等一等", @"等等"]];
     NSSet *resumeSet = [NSSet setWithArray:@[@"继续", @"接着", @"继续吧", @"接着念", @"播放", @"开始"]];
-    NSSet *downSet = [NSSet setWithArray:@[@"往下", @"往下面", @"下一点", @"下一段", @"下一页", @"快进"]];
-    NSSet *upSet = [NSSet setWithArray:@[@"往上", @"往上面", @"上一点", @"上一段", @"上一页", @"倒退"]];
-
     if ([pauseSet containsObject:n]) { [self setVoicePaused:YES]; return YES; }
     if ([resumeSet containsObject:n]) { [self setVoicePaused:NO]; return YES; }
-    if ([downSet containsObject:n]) { [self scrollByFraction:0.85]; return YES; }
-    if ([upSet containsObject:n]) { [self scrollByFraction:-0.85]; return YES; }
     return NO;
 }
 
